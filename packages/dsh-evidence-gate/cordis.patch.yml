@@ -1,0 +1,26 @@
+# dsh-evidence-gate — bundle patch layer
+#
+# This package is a CARRIER bundle: it ships no service row of its own, it only
+# mounts the plugin's host half (`lib/index.js`) into the profile.
+#
+# Why the file exists at all: DSH's installer (`plugin_manager.installBundle`,
+# what the Plugins page and every `dsh plugin add` route through) requires the
+# installed package to declare `dsh.bundle.patch`. A code plugin without it is
+# refused at inspect time (`not-a-bundle`), and a run that installs such a
+# package anyway is rolled back. Installing it by hand into `dependencies`
+# without this declaration leaves the plugin inert: the Loader only composes
+# rows that a selected bundle's patch contributes.
+#
+# The row id is the stable composition id; `name` is the package the Loader
+# imports. Keep them in sync with `dsh-plugin.naming.json`.
+- insert:
+    - id: promptlab-evidence-gate
+      name: dsh-evidence-gate
+      config:
+        # Execution-type requests get the acceptance contract appended to the
+        # last user message. See README for what each field does.
+        enabled: true
+        appendContract: true
+        locale: zh
+        channel: auto
+        maxContractAppends: 200

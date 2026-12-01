@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN" data-color="dark" data-theme="industrial" data-revision="0.6">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>LAUREL · 控制中心</title>
+<style>
+@@STYLE@@
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <div class="glow"></div>
+  <div class="fil a"></div>
+  <div class="fil b"></div>
+  <div class="bgwrap"><div class="space"></div><video id="bgv" class="bgvid" autoplay muted loop playsinline preload="auto" src="/laurel-center/art/center-v06/scene-2k60.webm"></video></div>
+  <div class="stars"></div>
+  <div class="sheen"></div>
+  <div class="grid"></div>
+  <div class="vtext en">Laurel · Center · 1600 × 900</div>
+
+  <header class="top">
+    <div class="mk" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 20c2-5 6-9 11-12M7 16C3 9 11 4 20 4c0 8-5 15-13 12Z"/></svg>
+    </div>
+    <div class="wm en">Laurel</div>
+    <div class="sl"></div>
+    <div class="sub en">// Control Center</div>
+    <div class="tt">控制中心</div>
+    <div class="r">
+      <div class="st"><b class="num">02</b><s>已装</s></div>
+      <div class="st"><b class="num">01</b><s>可更</s></div>
+      <div class="vs"></div>
+      <div class="ver en"></div>
+      <div class="vs"></div>
+      <button type="button" class="uisetbtn" id="uisetbtn" aria-haspopup="dialog"><i></i>UI 设置</button>
+    </div>
+  </header>
+  <div class="toprule"></div>
+
+  <aside class="reg">
+    <div class="hd">
+      <div><div class="e en">// Registry</div><h2>模块目录</h2></div>
+      <div class="c"><b class="num">07</b><s>Modules</s></div>
+    </div>
+    <div class="hr"></div>
+
+    <div class="srch">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
+      <input id="q" aria-label="搜索模块" placeholder="搜索模块" autocomplete="off"><kbd id="search-key">Ctrl+K</kbd>
+    </div>
+
+    <div class="chips">
+      <button type="button" class="chip on" aria-pressed="true" data-f="all">全部<b>00</b></button>
+      <button type="button" class="chip" aria-pressed="false" data-f="installed">已装<b>00</b></button>
+      <button type="button" class="chip" aria-pressed="false" data-f="update">可更<b>00</b></button>
+      <button type="button" class="chip" aria-pressed="false" data-f="missing">未装<b>00</b></button>
+    </div>
+
+    <div class="lowplate"><i class="seal"></i><i class="orb"></i><i class="orb b"></i><i class="orb c"></i></div>
+    <div class="list" id="list">
+    </div>
+
+    <div class="empty" id="emptyhint" hidden><span role="status">无匹配模块</span><button type="button" id="clearf">清除筛选</button></div>
+    <div class="hints"><u>↑↓</u>选择 <u>⏎</u>展开 <u>ESC</u>收起</div>
+    <div class="edgeset">
+      <span class="lb">边栏</span>
+      <span class="seg"><b class="on" data-edge="fade">渐隐</b><b data-edge="solid">实体</b></span>
+    </div>
+  </aside>
+
+  <div class="idx num">04</div>
+
+
+  <section class="deck" id="deck" aria-labelledby="d-name" inert>
+    <div class="deck-art" aria-hidden="true">
+      <div class="grain"></div>
+      <i class="seal"></i>
+      <i class="arc"></i><i class="arc b"></i>
+    </div>
+    <div class="dhead"><span class="e en">// Module</span><span class="i num" id="d-idx"></span><button type="button" id="d-close" aria-label="关闭模块详情">×</button></div>
+    <div class="dbody">
+      <div class="dleft">
+        <div class="en2 en" id="d-en"></div>
+        <h1 id="d-name"></h1>
+        <div class="tags" id="d-tags"></div>
+        <div class="desc" id="d-desc"></div>
+        <div class="caps" id="d-caps"></div>
+      </div>
+      <div class="dright">
+        <div class="spec" id="d-spec"></div>
+        <button type="button" class="act" id="d-act" hidden>
+          <b id="d-actl"></b>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 18 18 6M9 6h9v9"/></svg>
+        </button>
+      </div>
+    </div>
+
+  </section>
+  <div class="setview" id="d-set">
+      <div class="svhead"><span class="e">// Settings</span><span class="i num" id="s-idx"></span></div>
+      <div class="svtitle" id="s-name"></div>
+      <div class="svlist" id="s-list"></div>
+      <div class="svfoot">
+        <span class="svhint">ESC 返回</span>
+        <span class="svbtns"><button type="button" class="ghost" id="s-back">返回</button><button type="button" class="ghost" role="switch" id="s-toggle" aria-checked="false"></button></span>
+      </div>
+
+  </div>
+
+<div class="toast" id="toast" role="status"></div>
+<script>
+@@SCRIPT@@
+</script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+[
+  {
+    "insert": [
+      {
+        "id": "liveness-guard",
+        "name": "dsh-liveness-guard",
+        "config": {
+          "enabled": true,
+          "watchTools": ["wait_agent", "job_output", "workflow"],
+          "warnTools": ["pwsh", "terminal_send"],
+          "idleMs": 45000,
+          "silenceWindows": 2,
+          "cpuDeltaMs": 150,
+          "outputDeltaBytes": 64,
+          "clampMs": 600000,
+          "waitClampMs": 60000,
+          "graceMs": 3000,
+          "siderModel": false,
+          "siderProvider": "",
+          "siderModelId": "",
+          "siderTimeoutMs": 12000,
+          "debug": false,
+          "useSessionLog": false
+        }
+      }
+    ]
+  }
+]

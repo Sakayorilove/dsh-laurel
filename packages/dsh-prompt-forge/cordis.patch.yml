@@ -1,0 +1,11 @@
+# dsh-prompt-forge — bundle patch layer
+- insert:
+    - id: promptlab-prompt-forge
+      name: dsh-prompt-forge
+      config:
+        enabled: true
+        mode: rewrite
+        locale: zh
+        autoBind: true
+        keepOriginals: 200
+        channel: auto

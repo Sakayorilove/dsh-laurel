@@ -1,0 +1,119 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # ── 1. 语法：全仓每个 JS/MJS 都要能被解析 ──────────────────────────────
+  syntax:
+    name: 语法检查（全仓 JS/MJS）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: node --check 逐个文件
+        run: |
+          fail=0
+          while IFS= read -r -d '' f; do
+            node --check "$f" || { echo "::error file=$f::syntax error"; fail=1; }
+          done < <(git ls-files -z '*.js' '*.mjs' '*.cjs')
+          exit $fail
+
+  # ── 2. 单元测试：不装依赖，克隆下来就能跑 ──────────────────────────────
+  unit:
+    name: 单元测试（Linux）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tests/*.test.mjs
+
+  # ── 2b. 同一套单元测试在 Windows 上也要绿 ──────────────────────────────
+  # 维护者在 Windows 上开发。只跑 ubuntu 的话，Windows 侧坏掉要等到有人提 issue
+  # 才知道 —— 而「Windows 能跑」正是本项目对维护者的最低要求。
+  # POSIX 专属的断言（符号链接、执行位）会自动跳过，见 tests/portability.mjs。
+  unit-windows:
+    name: 单元测试（Windows）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tests/*.test.mjs
+
+  # ── 3. 客户端产物必须与源码一致 ────────────────────────────────────────
+  # lib/client.js 是 lib/client/** 的构建产物。手改产物、或改了源码忘了重建，
+  # 都会让「装上的人和仓库里的代码」不是同一份 —— 这一关专门堵它。
+  build-check:
+    name: 客户端产物一致性（Linux）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.28.3'
+      - name: 装依赖（跳过 Playwright 浏览器下载）
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: 产物与源码比对
+        run: pnpm run build:client:check
+
+  # ── 3b. Windows 上也必须有同一道产物门禁 ───────────────────────────────
+  build-check-windows:
+    name: 客户端产物一致性（Windows）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.28.3'
+      - name: 装依赖（跳过 Playwright 浏览器下载）
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: 产物与源码比对
+        run: pnpm run build:client:check
+
+  # ── 4. 打包成员：Windows / Linux 用同一份检查 ───────────────────────────
+  # 完整发布检查（隐私 + Gitleaks + 全部产物）由 privacy-guard.yml 跑；
+  # 这里只验证「pnpm pack 打出来的 tgz 没有把仓库开发文件带进去」。
+  package:
+    name: 安装包成员（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.28.3'
+      - name: 装依赖（跳过 Playwright 浏览器下载）
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: 准备输出目录
+        env:
+          PACK_DIR: ${{ runner.temp }}/laurel-pack
+        run: node -e "require('node:fs').mkdirSync(process.env.PACK_DIR,{recursive:true})"
+      - name: 打包
+        env:
+          PACK_DIR: ${{ runner.temp }}/laurel-pack
+        run: node -e "const p = process.env.PACK_DIR; import('./scripts/run-pnpm.mjs').then(({runPnpm}) => { const result = runPnpm(['pack', '--pack-destination', p, '--skip-manifest-obfuscation'], {stdio:'inherit'}); if (result.error) throw result.error; process.exitCode = result.status ?? 1 })"
+      - name: 检查成员
+        env:
+          PACK_DIR: ${{ runner.temp }}/laurel-pack
+        run: node scripts/check-package.mjs

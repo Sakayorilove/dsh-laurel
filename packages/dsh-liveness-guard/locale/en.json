@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Liveness guard",
+    "description": "Judges long waits by three hard signals — CPU, output and progress: waiting tools are clamped at the deadline, long commands only get warned, and the verdict reaches the model as visible text."
+  }
+}

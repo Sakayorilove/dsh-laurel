@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Acceptance contract",
+    "description": "Appends a fixed three-line acceptance contract (what changed, how it was checked, what was not checked) to the end of execution-type requests, so a turn states its evidence instead of only claiming success. Creativity-type requests are left byte-identical, history is never rewritten, and a failure to classify releases the message unchanged. Adds a fixed number of tokens to each matched request; nothing is sent anywhere else."
+  }
+}

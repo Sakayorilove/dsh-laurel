@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+# 现在没有模块之间的 npm 依赖：模块要么零依赖，要么用宿主共享包（desktop-runtime.json
+# 里声明的 @deepseek-ai/*）。linkWorkspacePackages 保留给以后的隐藏公共库：
+# 让 pnpm 在本地按 workspace 解析，不去 registry 找不存在的版本。
+linkWorkspacePackages: true
+
+allowBuilds:
+  esbuild: true

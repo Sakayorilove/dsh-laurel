@@ -1,0 +1,143 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "name": "b8e9de169c42f8bc8c46f6df5f2a588be1260c2849aa0bd8b63e2b9a53a35831.webp",
+      "mime": "image/webp",
+      "bytes": 17472,
+      "width": 274,
+      "height": 336
+    },
+    {
+      "name": "dd59c6f6d5edf1f94c8e5a53fecfb7b44cf127b5045624e5d4a2d3d63d74b11d.webp",
+      "mime": "image/webp",
+      "bytes": 17472,
+      "width": 274,
+      "height": 336
+    },
+    {
+      "name": "ee7f44403467430739ffc96d2953b97ef5b7994c0ea304c7e1c8e6844f66cd2a.webp",
+      "mime": "image/webp",
+      "bytes": 88946,
+      "width": 444,
+      "height": 858
+    },
+    {
+      "name": "76016a5de08c3e18c113131cf24ab7c03153b2dbcd2bc3f8c203ba2ea2954165.webp",
+      "mime": "image/webp",
+      "bytes": 50132,
+      "width": 444,
+      "height": 858
+    },
+    {
+      "name": "cce455ff10b55d64dddd19d4b5bdc6397529ac336beb937de6c6c598e4e56ebd.png",
+      "mime": "image/png",
+      "bytes": 36301,
+      "width": 554,
+      "height": 536
+    },
+    {
+      "name": "8c8a8dd5df7ad2cc2c5589702083d615d799fd673dbab1f572717b845f8ecacf.jpg",
+      "mime": "image/jpeg",
+      "bytes": 56529,
+      "width": 520,
+      "height": 500
+    },
+    {
+      "name": "b5873f289ba755c8f322bf297afa0e44482574ce042476e90fc0024df84c94dd.png",
+      "mime": "image/png",
+      "bytes": 60708,
+      "width": 460,
+      "height": 460
+    },
+    {
+      "name": "3f09e6f7323bb47e524037d693957dc4e9124c47c5d5c2f1b6489a04306fd1d2.jpg",
+      "mime": "image/jpeg",
+      "bytes": 303913,
+      "width": 1600,
+      "height": 900
+    },
+    {
+      "name": "e8c1f7cee5288c615e07d96307956f1d774e817c22d731a07bdc5c9c45035d66.jpg",
+      "mime": "image/jpeg",
+      "bytes": 564543,
+      "width": 2560,
+      "height": 1440
+    },
+    {
+      "name": "21e5893585726fba08b2609307a23f09a769167aca635d181c8450910fd34149.png",
+      "mime": "image/png",
+      "bytes": 12220,
+      "width": 200,
+      "height": 200
+    },
+    {
+      "name": "f17a48a2a8d1f356eb7a361e7606c68e0f1312e559b9c9ead80d551c70819dd7.png",
+      "mime": "image/png",
+      "bytes": 18692,
+      "width": 240,
+      "height": 240
+    },
+    {
+      "name": "a89b6c834fbaabf2c115c682d0acf11fd81514caa7f597710f2f44fe4df96c6f.svg",
+      "mime": "image/svg+xml",
+      "bytes": 479
+    },
+    {
+      "name": "1fa6ad4f4e91c2687e9593a1a1a82810e1aef4b13a5a549e93d59970e52401e4.svg",
+      "mime": "image/svg+xml",
+      "bytes": 352
+    },
+    {
+      "name": "a5ccfb1b186d6d79c8e7c78714ead2d4fa1cc1127af2c112eeb69f7fd0e06f04.svg",
+      "mime": "image/svg+xml",
+      "bytes": 345
+    },
+    {
+      "name": "837e2c1fea7a62dbe566f69aa69eff93c3f987b1b7580f5006b8c534a1df203d.svg",
+      "mime": "image/svg+xml",
+      "bytes": 321
+    },
+    {
+      "name": "e5581db29ea444efa3140983c4b3aac3f5612fc84904f4c46749a04d386851ca.webm",
+      "mime": "video/webm",
+      "bytes": 8835025
+    },
+    {
+      "name": "b35733d95f12305486782a77432cf1b627b14e9ad26758a0f33552389354c92c.woff2",
+      "mime": "font/woff2",
+      "bytes": 80672
+    },
+    {
+      "name": "458eda1054d5cc43c277cae3c4c81b7fba14bcb6d2d9a45a71cb4c7d95959a87.woff2",
+      "mime": "font/woff2",
+      "bytes": 81396
+    },
+    {
+      "name": "26dde4417d202ffbd1a35a6e429fe05a2584ed82807d425c9b5a75bfe85c81d4.woff2",
+      "mime": "font/woff2",
+      "bytes": 80812
+    }
+  ],
+  "aliases": {
+    "art/center-v06/sidebar-stencil-light.webp": "/laurel-center/materials/ee7f44403467430739ffc96d2953b97ef5b7994c0ea304c7e1c8e6844f66cd2a.webp",
+    "art/center-v06/sidebar-stencil-dark.webp": "/laurel-center/materials/76016a5de08c3e18c113131cf24ab7c03153b2dbcd2bc3f8c203ba2ea2954165.webp",
+    "art/center-v06/sidebar-stencil-orbit-light.webp": "/laurel-center/materials/b8e9de169c42f8bc8c46f6df5f2a588be1260c2849aa0bd8b63e2b9a53a35831.webp",
+    "art/center-v06/sidebar-stencil-orbit-dark.webp": "/laurel-center/materials/dd59c6f6d5edf1f94c8e5a53fecfb7b44cf127b5045624e5d4a2d3d63d74b11d.webp",
+    "art/center-v06/emblem.png": "/laurel-center/materials/cce455ff10b55d64dddd19d4b5bdc6397529ac336beb937de6c6c598e4e56ebd.png",
+    "art/center-v06/tex-band.jpg": "/laurel-center/materials/8c8a8dd5df7ad2cc2c5589702083d615d799fd673dbab1f572717b845f8ecacf.jpg",
+    "art/center-v06/tex-splat.png": "/laurel-center/materials/b5873f289ba755c8f322bf297afa0e44482574ce042476e90fc0024df84c94dd.png",
+    "art/center-v06/art-1600.jpg": "/laurel-center/materials/3f09e6f7323bb47e524037d693957dc4e9124c47c5d5c2f1b6489a04306fd1d2.jpg",
+    "art/center-v06/space-2560.jpg": "/laurel-center/materials/e8c1f7cee5288c615e07d96307956f1d774e817c22d731a07bdc5c9c45035d66.jpg",
+    "art/center-v06/tex-dots.png": "/laurel-center/materials/21e5893585726fba08b2609307a23f09a769167aca635d181c8450910fd34149.png",
+    "art/center-v06/speckle.png": "/laurel-center/materials/f17a48a2a8d1f356eb7a361e7606c68e0f1312e559b9c9ead80d551c70819dd7.png",
+    "art/center-v06/icons/leaf.svg": "/laurel-center/materials/a89b6c834fbaabf2c115c682d0acf11fd81514caa7f597710f2f44fe4df96c6f.svg",
+    "art/center-v06/icons/search.svg": "/laurel-center/materials/1fa6ad4f4e91c2687e9593a1a1a82810e1aef4b13a5a549e93d59970e52401e4.svg",
+    "art/center-v06/icons/arrow-up-right.svg": "/laurel-center/materials/a5ccfb1b186d6d79c8e7c78714ead2d4fa1cc1127af2c112eeb69f7fd0e06f04.svg",
+    "art/center-v06/icons/chevron-right.svg": "/laurel-center/materials/837e2c1fea7a62dbe566f69aa69eff93c3f987b1b7580f5006b8c534a1df203d.svg",
+    "art/center-v06/scene-2k60.webm": "/laurel-center/materials/e5581db29ea444efa3140983c4b3aac3f5612fc84904f4c46749a04d386851ca.webm",
+    "art/center-v06/sub30-Saira.woff2": "/laurel-center/materials/b35733d95f12305486782a77432cf1b627b14e9ad26758a0f33552389354c92c.woff2",
+    "art/center-v06/sub30-Display.woff2": "/laurel-center/materials/458eda1054d5cc43c277cae3c4c81b7fba14bcb6d2d9a45a71cb4c7d95959a87.woff2",
+    "art/center-v06/sub30-Text.woff2": "/laurel-center/materials/26dde4417d202ffbd1a35a6e429fe05a2584ed82807d425c9b5a75bfe85c81d4.woff2"
+  }
+}

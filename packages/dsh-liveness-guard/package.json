@@ -1,0 +1,37 @@
+{
+  "name": "dsh-liveness-guard",
+  "version": "0.4.4",
+  "description": "长等待的客观存活看门狗：按 CPU/输出/进度三条硬信号判断是否卡死，等待类工具到点钳制，长命令只告警不误杀。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./probe": "./lib/probe.mjs",
+    "./config": "./lib/config.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "laurel",
+    "watchdog",
+    "timeout",
+    "liveness"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": "^0.2.2-rc.5"
+  },
+  "private": true
+}
