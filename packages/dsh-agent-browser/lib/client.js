@@ -1,3 +1,11 @@
+/**
+ * dsh-agent-browser — client half (P1 skeleton).
+ *
+ * Registers the `agent-browser` sidebar tab type and runs the command loop that
+ * the host tools drive. All page access goes through the renderer-owned
+ * <webview>: the desktop shell approves one guest per lease, and everything the
+ * host needs is a script the renderer runs inside that guest.
+ */
 window.__ModuleLoader__.load({
   id: 'dsh-agent-browser',
   factory(require) {
@@ -740,7 +748,7 @@ window.__ModuleLoader__.load({
               }
             }
             case 'reveal':
-              return { ok: true, value: host.reveal() }
+              return { ok: true, value: host.reveal(sessionId) }
             case 'openPreview': {
               let tabId
               const existing = activeRef.current === undefined ? undefined : framesRef.current.get(activeRef.current)
@@ -781,6 +789,10 @@ window.__ModuleLoader__.load({
             }
             case 'status':
               return { ok: true, value: { build: BUILD, activeTabId: activeRef.current ?? null, tabs: tabsRef.current.map(tab => ({ tabId: tab.tabId, url: tab.url, title: tab.title })) } }
+            case 'ensureTab': {
+              const tabId = tabsRef.current[0]?.tabId ?? (await createTab()).tabId
+              return { ok: true, value: { tabId } }
+            }
             case 'open': {
               const opened = await createTab(command.url)
               return { ok: true, value: opened }
@@ -1001,33 +1013,36 @@ window.__ModuleLoader__.load({
         mountedRef.current = true
         const carrier = window.dshDesktop
         bridgeRef.current = carrier && carrier.browser ? carrier.browser : undefined
-        let cancelled = false
+        const lifetime = new AbortController()
+        const { signal } = lifetime
         const post = (path, body) => fetch(API + path, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body),
+          signal,
         })
         const loop = async () => {
-          while (!cancelled) {
+          while (!signal.aborted) {
             try {
               const response = await post('/poll', {
                 clientId,
                 version: BUILD,
                 tabs: tabsRef.current.map(tab => ({ tabId: tab.tabId, url: tab.url, title: tab.title, active: tab.tabId === activeRef.current })),
               })
-              if (cancelled) break
+              if (signal.aborted) break
               if (!response.ok) {
                 setNotice('命令通道不可用 HTTP ' + response.status)
                 await sleep(1500)
                 continue
               }
               const data = await response.json()
+              if (signal.aborted) break
               if (data.command) {
                 const outcome = await runCommand(data.command)
                 await post('/result', { clientId, id: data.command.id, ...outcome })
               }
             } catch (error) {
-              if (cancelled) break
+              if (signal.aborted) break
               setNotice('命令通道中断，重试中…')
               await sleep(1500)
             }
@@ -1035,7 +1050,7 @@ window.__ModuleLoader__.load({
         }
         loop()
         return () => {
-          cancelled = true
+          lifetime.abort()
           mountedRef.current = false
           stopAnnotationPolling()
           for (const frame of framesRef.current.values()) {
@@ -1121,11 +1136,11 @@ window.__ModuleLoader__.load({
         if (phase === 'busy') return
         setPhase('busy')
         try {
-          if (typeof focusBrowserTab === 'function') focusBrowserTab()
+          const sessionId = focusBrowserTab()
           const response = await fetch(API + '/preview', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ path: absolutePath }),
+            body: JSON.stringify({ path: absolutePath, sessionId }),
           })
           const data = await response.json()
           setPhase(data !== undefined && data.ok === true ? 'done' : 'error')
@@ -1149,17 +1164,20 @@ window.__ModuleLoader__.load({
 
     return {
       __test: { BUILD, normalizeUrl, collectSnapshot, clickRef, typeInto, pressKey, scrollPage, waitForCondition, waitForEvent, invokeScript, installAnnotationOverlay },
-      inject: ['slots', 'layout', 'sidebarRight', 'sidebarRightTabs'],
+      inject: ['slots', 'sidebarRight', 'sidebarRightTabs'],
       apply(ctx) {
+        const sidebar = ctx.sidebarRight
         const focusBrowserTab = () => {
-          try { ctx.sidebarRight.openTab(KIND) } catch (error) { console.warn('[dsh-agent-browser] focus tab failed:', (error && error.message) || error) }
+          const sessionId = sidebar.mounted.getSnapshot()
+          if (sessionId === undefined) throw new Error('当前会话的侧栏尚未就绪')
+          if (!sidebar.isExpanded() || sidebar.active()?.kind !== KIND) sidebar.openTab(KIND)
+          return sessionId
         }
         const host = {
-          reveal() {
-            let error
-            try { ctx.layout.openRightbar(true, false) } catch (failure) { error = String((failure && failure.message) || failure) }
-            try { ctx.sidebarRight.openTab(KIND) } catch (failure) { error = String((failure && failure.message) || failure) }
-            return { revealed: true, error: error ?? null }
+          reveal(sessionId) {
+            if (sidebar.mounted.getSnapshot() !== sessionId) return { revealed: false }
+            focusBrowserTab()
+            return { revealed: true }
           },
         }
 
@@ -1182,31 +1200,45 @@ window.__ModuleLoader__.load({
           key: TAB_ID,
         }, (props) => h(Panel, { ...props, host }))), 'dsh-agent-browser: body')
 
-        // Dev convenience: make sure one panel exists (and is focused) so the host
-        // tool has a peer. Always calling openTab also re-mounts the body after a
-        // plugin reload, when the tab exists but its body was unmounted.
         ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document.actions', () => ctx.slots.register({
           name: 'sidebar.right.tab.document.actions',
           id: 'agent-browser-annotate',
           order: 40,
         }, (props) => h(PreviewAnnotateAction, { ...props, focusBrowserTab }))), 'dsh-agent-browser: preview action')
 
-        let attempts = 0
-        let stopped = false
-        const tryOpen = () => {
-          if (stopped || attempts >= 40) return
-          attempts += 1
-          try {
-            ctx.sidebarRight.openTab(KIND)
-            stopped = true
-            return
-          } catch (error) {
-            console.warn('[dsh-agent-browser] openTab attempt', attempts, 'failed:', (error && error.message) || error)
+        if (window.dshDesktop?.browser !== undefined) ctx.effect(() => {
+          let listening
+          const sync = () => {
+            listening?.abort()
+            listening = undefined
+            const sessionId = sidebar.mounted.getSnapshot()
+            if (sessionId === undefined || document.visibilityState === 'hidden') return
+            listening = new AbortController()
+            const { signal } = listening
+            const url = `${API}/activation?sessionId=${encodeURIComponent(sessionId)}`
+            const listen = async () => {
+              while (!signal.aborted) {
+                try {
+                  const response = await fetch(url, { signal })
+                  if (!response.ok) throw new Error('HTTP ' + response.status)
+                  const request = await response.json()
+                  if (!signal.aborted && request.open === true) focusBrowserTab()
+                } catch {
+                  if (!signal.aborted) await sleep(1500)
+                }
+              }
+            }
+            void listen()
           }
-          setTimeout(tryOpen, 1500)
-        }
-        const timer = setTimeout(tryOpen, 1500)
-        ctx.effect(() => () => { stopped = true; clearTimeout(timer) }, 'dsh-agent-browser: auto-open')
+          const unsubscribe = sidebar.mounted.subscribe(sync)
+          document.addEventListener('visibilitychange', sync)
+          sync()
+          return () => {
+            unsubscribe()
+            document.removeEventListener('visibilitychange', sync)
+            listening?.abort()
+          }
+        }, 'dsh-agent-browser: activation listener')
       },
     }
   },

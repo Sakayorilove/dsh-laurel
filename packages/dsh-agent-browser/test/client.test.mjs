@@ -91,7 +91,6 @@ test('client module identifies itself with the package name', () => {
   assert.ok(mod.inject.includes('slots'))
   assert.ok(mod.inject.includes('sidebarRight'))
   assert.ok(mod.inject.includes('sidebarRightTabs'))
-  assert.ok(mod.inject.includes('layout'))
 })
 
 test('apply registers one tab type and one body under the same identity', () => {
@@ -113,6 +112,60 @@ test('apply registers one tab type and one body under the same identity', () => 
   assert.ok(previewAction !== undefined, 'document preview action registered')
   assert.equal(previewAction.options.id, 'agent-browser-annotate')
   assert.equal(typeof previewAction.component, 'function')
+})
+
+test('desktop startup waits for an activation request before opening the sidebar', async () => {
+  const requests = []
+  const { mod, sandbox } = loadModule({
+    AbortController,
+    fetch(url, { signal }) {
+      return new Promise((resolve, reject) => {
+        requests.push({ url, signal, reply: open => resolve({ ok: true, json: async () => ({ open }) }) })
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    },
+  })
+  sandbox.window.dshDesktop = { browser: {} }
+  sandbox.document.addEventListener = () => {}
+  sandbox.document.removeEventListener = () => {}
+  const { ctx } = fakeContext()
+  let sessionId = 'first'
+  let expanded = false
+  let sync
+  let dispose
+  Object.assign(ctx.sidebarRight, {
+    mounted: { getSnapshot: () => sessionId, subscribe(callback) { sync = callback; return () => {} } },
+    isExpanded: () => expanded,
+    active: () => expanded ? { kind: 'agent-browser' } : undefined,
+    openTab(kind) { assert.equal(kind, 'agent-browser'); expanded = true },
+  })
+  const effect = ctx.effect
+  ctx.effect = (factory, label) => {
+    const cleanup = effect(factory)
+    if (label === 'dsh-agent-browser: activation listener') dispose = cleanup
+  }
+  mod.apply(ctx)
+  try {
+    assert.equal(requests[0].url, '/agent-browser/api/activation?sessionId=first')
+    assert.equal(expanded, false)
+    requests[0].reply(false)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(expanded, false)
+
+    sessionId = 'second'
+    sync()
+    assert.equal(requests[1].signal.aborted, true)
+    requests[1].reply(true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(expanded, false)
+
+    assert.equal(requests[2].url, '/agent-browser/api/activation?sessionId=second')
+    requests[2].reply(true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(expanded, true)
+  } finally {
+    dispose()
+  }
 })
 
 test('normalizeUrl only accepts http(s) and guesses a scheme for bare hosts', () => {

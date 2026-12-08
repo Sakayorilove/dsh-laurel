@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { mkdtemp } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { Broker, writeShot } from '../lib/index.mjs'
+import { apply, Broker, writeShot } from '../lib/index.mjs'
 
 function fakeResponse() {
   return {
@@ -30,6 +31,7 @@ test('a held poll receives the next command without a queue', async () => {
     assert.equal(delivered.command.kind, 'ping')
     assert.ok(delivered.command.id.startsWith('c'))
 
+    assert.deepEqual(broker.settle('other', { id: delivered.command.id, ok: true }), { settled: false })
     assert.deepEqual(broker.settle('c1', { id: delivered.command.id, ok: true, value: { pong: true } }), { settled: true })
     assert.deepEqual(await pending, { ok: true, value: { pong: true }, error: undefined })
   } finally {
@@ -89,6 +91,67 @@ test('dispose releases held polls and fails pending work', async () => {
   const outcome = await pending
   assert.equal(outcome.ok, false)
   assert.match(outcome.error, /unloaded/)
+})
+
+test('only a browser operation wakes the matching session and waits for its panel', { timeout: 5000 }, async (t) => {
+  const tools = new Map()
+  const disposers = []
+  let handler
+  apply({
+    get() {},
+    effect(factory) { disposers.push(factory()) },
+    tools: { register(tool) { tools.set(tool.name, tool) } },
+    webServer: { register(route) { handler = route.handler } },
+  })
+  const listeners = new Map()
+  const server = createServer((req, res) => {
+    if (req.url.includes('/activation?')) listeners.get(req.url.split('=').at(-1))?.()
+    void handler(req, res)
+  })
+  t.after(() => {
+    for (const dispose of disposers.reverse()) dispose?.()
+    server.closeAllConnections()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const url = `http://127.0.0.1:${server.address().port}/agent-browser/api`
+  const listen = async (sessionId) => {
+    const { promise: ready, resolve } = Promise.withResolvers()
+    listeners.set(sessionId, resolve)
+    const response = fetch(`${url}/activation?sessionId=${sessionId}`).then(res => res.json())
+    await ready
+    return { response }
+  }
+  const post = (path, body) => fetch(`${url}/${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then(res => res.json())
+  const other = await listen('other')
+  const target = await listen('target')
+  let openedOther = false
+  void other.response.then(response => { openedOther = response.open }, () => {})
+
+  const exec = { agent: { id: 'target' }, signal: t.signal }
+  assert.equal((await tools.get('browser_status').execute({}, exec)).connected, false)
+  assert.deepEqual(await tools.get('browser_tabs').execute({}, exec), { activeTabId: null, tabs: [] })
+
+  const navigation = tools.get('browser_navigate').execute({ url: 'http://localhost/example' }, exec)
+  void navigation.catch(() => {})
+  assert.deepEqual(await target.response, { open: true })
+  const clientId = 'panel:target:p1-test:i1'
+  for (const [kind, value] of [
+    ['reveal', { revealed: true }],
+    ['ensureTab', { tabId: 't1' }],
+    ['navigate', { tabId: 't1', url: 'http://localhost/example' }],
+  ]) {
+    const { command } = await post('poll', { clientId, tabs: [] })
+    assert.equal(command.kind, kind)
+    if (kind === 'navigate') assert.equal(command.tabId, 't1')
+    await post('result', { clientId, id: command.id, ok: true, value })
+  }
+  assert.deepEqual(await navigation, { tabId: 't1', url: 'http://localhost/example' })
+  assert.equal(openedOther, false)
 })
 
 test('writeShot decodes base64 into the requested directory', async () => {

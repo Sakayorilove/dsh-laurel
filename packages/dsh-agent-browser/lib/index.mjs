@@ -20,6 +20,85 @@ const POLL_HOLD_MS = 20_000
 const MAX_BODY_BYTES = 24 * 1024 * 1024
 const CLIENT_TTL_MS = 60_000
 const MAX_TABS = 4
+const ACTIVATION_TIMEOUT_MS = 8000
+const PANEL_UNAVAILABLE = 'Agent 浏览器面板没有连接：请在当前会话的右侧边栏打开「Agent 浏览器」，再重试。'
+
+function sessionOfPanel(clientId) {
+  const parts = clientId.split(':')
+  return parts[0] === 'panel' && parts.length >= 4 ? parts.slice(1, -2).join(':') : undefined
+}
+
+/** The desktop listens while its session is visible. The panel's first poll completes activation. */
+class PanelActivation {
+  requests = new Map()
+  listeners = new Map()
+
+  notify(sessionId) {
+    const request = this.requests.get(sessionId)
+    const listeners = this.listeners.get(sessionId)
+    const listener = listeners?.values().next().value
+    if (request === undefined || request.sent || listener === undefined) return
+    request.sent = true
+    listener(true)
+  }
+
+  listen(sessionId, res) {
+    const listeners = this.listeners.get(sessionId) ?? new Set()
+    const remove = () => {
+      clearTimeout(timer)
+      listeners.delete(reply)
+      if (listeners.size === 0) this.listeners.delete(sessionId)
+    }
+    const reply = (open) => {
+      remove()
+      res.off('close', remove)
+      send(res, 200, { open })
+    }
+    const timer = setTimeout(() => reply(false), POLL_HOLD_MS)
+    res.once('close', remove)
+    listeners.add(reply)
+    this.listeners.set(sessionId, listeners)
+    this.notify(sessionId)
+  }
+
+  async wait(sessionId, signal) {
+    signal?.throwIfAborted()
+    let request = this.requests.get(sessionId)
+    if (request === undefined) {
+      const { promise, resolve } = Promise.withResolvers()
+      const timer = setTimeout(() => this.finish(sessionId), ACTIVATION_TIMEOUT_MS)
+      request = { promise, resolve, timer, sent: false, callers: 0 }
+      this.requests.set(sessionId, request)
+      this.notify(sessionId)
+    }
+    request.callers += 1
+    const { promise: cancelled, reject } = Promise.withResolvers()
+    const abort = () => reject(signal.reason)
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      return await Promise.race([request.promise, cancelled])
+    } finally {
+      signal?.removeEventListener('abort', abort)
+      request.callers -= 1
+      if (request.callers === 0 && this.requests.get(sessionId) === request) this.finish(sessionId)
+    }
+  }
+
+  finish(sessionId, clientId = null) {
+    const request = this.requests.get(sessionId)
+    if (request === undefined) return
+    this.requests.delete(sessionId)
+    clearTimeout(request.timer)
+    request.resolve(clientId)
+  }
+
+  dispose() {
+    for (const sessionId of this.requests.keys()) this.finish(sessionId)
+    for (const listeners of this.listeners.values()) {
+      for (const reply of listeners) reply(false)
+    }
+  }
+}
 
 function send(res, status, value) {
   try {
@@ -122,6 +201,8 @@ export class Broker {
       }
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        const queued = client.queue.findIndex(entry => entry.id === id)
+        if (queued !== -1) client.queue.splice(queued, 1)
         resolveResult({ ok: false, error: `renderer did not answer ${command.kind} within ${timeoutMs}ms` })
       }, timeoutMs)
       this.pending.set(id, { resolve: resolveResult, timer, clientId })
@@ -131,7 +212,7 @@ export class Broker {
   settle(clientId, message) {
     if (message === null || typeof message !== 'object') return { settled: false }
     const entry = this.pending.get(message.id)
-    if (entry === undefined) return { settled: false }
+    if (entry === undefined || entry.clientId !== clientId) return { settled: false }
     this.pending.delete(message.id)
     clearTimeout(entry.timer)
     entry.resolve({
@@ -155,6 +236,12 @@ export class Broker {
       send(previous.res, 200, { command: null, holdMs: POLL_HOLD_MS })
     }
     const waiter = { res, timer: undefined }
+    res.once?.('close', () => {
+      if (client.waiter !== waiter) return
+      clearTimeout(waiter.timer)
+      client.waiter = undefined
+      client.lastSeen = 0
+    })
     waiter.timer = setTimeout(() => {
       if (client.waiter === waiter) client.waiter = undefined
       send(res, 200, { command: null, holdMs: POLL_HOLD_MS })
@@ -182,6 +269,7 @@ export class Broker {
 
 export function apply(ctx) {
   const broker = new Broker()
+  const activation = new PanelActivation()
   const shotsDir = resolve(process.env.DSH_HOME ?? resolve(homedir(), '.dsh'), 'agent-browser', 'shots')
 
   const requireConnection = () => {
@@ -206,13 +294,20 @@ export function apply(ctx) {
     kind: 'prefix',
     path: ROUTE,
     handler: guarded(async (req, res) => {
-      const path = new URL(req.url ?? '/', 'http://localhost').pathname
+      const { pathname: path, searchParams } = new URL(req.url ?? '/', 'http://localhost')
+      if (req.method === 'GET' && path === `${ROUTE}/activation`) {
+        const sessionId = searchParams.get('sessionId')
+        if (!sessionId) { send(res, 400, { error: 'sessionId is required' }); return }
+        activation.listen(sessionId, res)
+        return
+      }
       if (req.method === 'POST' && path === `${ROUTE}/poll`) {
         const body = await readBody(req)
         const clientId = String(body.clientId ?? '')
         if (clientId === '') { send(res, 400, { error: 'clientId is required' }); return }
         const client = broker.touch(clientId, body.tabs)
         broker.poll(client, res)
+        activation.finish(sessionOfPanel(clientId), clientId)
         return
       }
       if (req.method === 'POST' && path === `${ROUTE}/result`) {
@@ -239,7 +334,8 @@ export function apply(ctx) {
       if (req.method === 'POST' && path === `${ROUTE}/preview`) {
         const body = await readBody(req)
         try {
-          const result = await openPreviewInPanel(String(body.path ?? ''))
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined
+          const result = await openPreviewInPanel(String(body.path ?? ''), sessionId)
           send(res, 200, { ok: true, ...result })
         } catch (error) {
           send(res, 200, { ok: false, error: String((error && error.message) || error) })
@@ -251,40 +347,37 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => ctx.webServer.register(route), 'agent-browser: api route')
-  ctx.effect(() => () => broker.dispose(), 'agent-browser: broker')
-
-  const pickClient = () => broker.primary()
-
-  const notConnected = () => ({
-    ok: false,
-    error: 'Agent 浏览器面板没有连接：先在右侧边栏打开「Agent 浏览器」标签，再试一次。',
-  })
+  ctx.effect(() => () => {
+    activation.dispose()
+    broker.dispose()
+  }, 'agent-browser: broker')
 
   /**
    * Prefer the panel that is actually on screen: a retained tab body can stay
    * mounted while the column is collapsed, and capturePage is empty there.
    */
   const whoamiCache = new Map()
-  let visibilityCache = { at: 0, clientId: null }
-  const pickClientId = async () => {
+  const visibilityCache = new Map()
+  const liveClients = (sessionId) => broker.liveClients().filter(client => sessionId === undefined || sessionOfPanel(client.id) === sessionId)
+  const pickClientId = async (sessionId) => {
     const now = Date.now()
-    const cached = visibilityCache.clientId === null ? undefined : broker.clients.get(visibilityCache.clientId)
-    if (cached !== undefined && now - visibilityCache.at < 3000 && now - cached.lastSeen < CLIENT_TTL_MS) return cached.id
-    const live = broker.liveClients().sort((a, b) => b.lastSeen - a.lastSeen)
+    const cached = visibilityCache.get(sessionId)
+    const live = liveClients(sessionId).sort((a, b) => b.lastSeen - a.lastSeen)
+    if (cached !== undefined && now - cached.at < 3000 && live.some(client => client.id === cached.clientId && client.waiter !== undefined)) {
+      return cached.clientId
+    }
+    let fallback = null
     for (const candidate of live) {
       const outcome = await broker.call(candidate.id, { kind: 'whoami' }, 4000)
       const value = outcome !== undefined && outcome.ok === true ? outcome.value : undefined
-      if (value !== undefined && typeof value === 'object') whoamiCache.set(candidate.id, value)
-      if (value !== undefined && value.hostConnected === true && value.rect !== null && value.rect !== undefined && value.rect.w > 40) {
-        visibilityCache = { at: Date.now(), clientId: candidate.id }
-        return candidate.id
+      if (value && typeof value === 'object') {
+        whoamiCache.set(candidate.id, value)
+        fallback ??= candidate.id
+        if (value.hostConnected === true && value.rect?.w > 40) {
+          visibilityCache.set(sessionId, { at: Date.now(), clientId: candidate.id })
+          return candidate.id
+        }
       }
-    }
-    const fallback = live.length > 0 ? live[0].id : null
-    visibilityCache = { at: Date.now(), clientId: fallback }
-    if (fallback !== null) {
-      const outcome = await broker.call(fallback, { kind: 'whoami' }, 4000)
-      if (outcome !== undefined && outcome.ok === true && outcome.value !== undefined) whoamiCache.set(fallback, outcome.value)
     }
     return fallback
   }
@@ -297,9 +390,10 @@ export function apply(ctx) {
       schema: { type: 'object', additionalProperties: true },
       render: renderJson,
     },
-    async execute() {
-      const live = broker.liveClients()
-      const clientId = await pickClientId()
+    async execute(_args, exec) {
+      const sessionId = exec?.agent?.id
+      const live = liveClients(sessionId)
+      const clientId = await pickClientId(sessionId)
       const probe = clientId === null ? undefined : whoamiCache.get(clientId)
       return {
         connected: clientId !== null,
@@ -326,8 +420,8 @@ export function apply(ctx) {
       schema: { type: 'object', additionalProperties: true },
       render: renderJson,
     },
-    async execute(args) {
-      const clientId = typeof args.clientId === 'string' ? args.clientId : await pickClientId()
+    async execute(args, exec) {
+      const clientId = typeof args.clientId === 'string' ? args.clientId : await pickClientId(exec?.agent?.id)
       if (clientId === null) return { clientId: null, ok: false, value: null, error: 'no panel connected' }
       const outcome = await broker.call(clientId, { kind: 'ping', tabId: args.tabId }, 15_000)
       return {
@@ -350,32 +444,28 @@ export function apply(ctx) {
     return result.value
   }
 
-  const callPanel = async (command, timeoutMs = 30_000, action = command.kind) => {
-    const clientId = await pickClientId()
-    if (clientId === null) {
-      throw new Error('Agent 浏览器面板没有连接：请先在右侧边栏打开「Agent 浏览器」标签，再重试。')
+  const panelFor = (sessionId, signal) => {
+    let connection
+    const connect = (open = true) => connection ??= (async () => {
+      const connected = await pickClientId(sessionId)
+      if (connected !== null || !open || sessionId === undefined) return connected
+      const ready = liveClients(sessionId).find(client => client.waiter !== undefined)
+      if (ready !== undefined) return ready.id
+      return activation.wait(sessionId, signal)
+    })()
+    const callPanel = async (command, timeoutMs = 30_000, action = command.kind) => {
+      const clientId = await connect()
+      signal?.throwIfAborted()
+      if (clientId === null) throw new Error(PANEL_UNAVAILABLE)
+      return unwrap(await broker.call(clientId, command, timeoutMs), action)
     }
-    return unwrap(await broker.call(clientId, command, timeoutMs), action)
-  }
-
-  const ensureTab = async (url) => {
-    const clientId = await pickClientId()
-    if (clientId === null) {
-      throw new Error('Agent 浏览器面板没有连接：请先在右侧边栏打开「Agent 浏览器」标签，再重试。')
+    const revealFirst = async () => { await callPanel({ kind: 'reveal' }, 10_000, '显示面板') }
+    const ensureTab = async () => {
+      await revealFirst()
+      const tab = await callPanel({ kind: 'ensureTab' }, 45_000, '打开标签页')
+      return tab.tabId
     }
-    await broker.call(clientId, { kind: 'reveal' }, 10_000)
-    const probe = whoamiCache.get(clientId)
-    const tabs = probe !== undefined && Array.isArray(probe.tabs) ? probe.tabs : []
-    if (tabs.length > 0) return tabs[0].tabId
-    const opened = unwrap(await broker.call(clientId, { kind: 'open', url }, 45_000), '打开标签页')
-    return opened.tabId
-  }
-
-  /** Expand the sidebar column and focus the agent browser tab; best effort. */
-  const revealFirst = async () => {
-    const clientId = await pickClientId().catch(() => null)
-    if (clientId === null) return
-    try { await broker.call(clientId, { kind: 'reveal' }, 10_000) } catch { /* best effort */ }
+    return { connect, callPanel, revealFirst, ensureTab }
   }
 
   // ---- local static preview server --------------------------------------
@@ -426,7 +516,7 @@ export function apply(ctx) {
   }
 
   /** Serve one file's directory, then drive the sidebar browser to open it with annotation on. */
-  async function openPreviewInPanel(filePath) {
+  async function openPreviewInPanel(filePath, sessionId, signal) {
     if (typeof filePath !== 'string' || filePath.trim() === '') throw new Error('缺少文件路径')
     const abs = resolve(filePath.trim())
     const info = await stat(abs).catch(() => null)
@@ -434,17 +524,10 @@ export function apply(ctx) {
     const served = await ensureLocalDir(dirname(abs))
     const rel = relative(served.root, abs).split(sep).map(segment => encodeURIComponent(segment)).join('/')
     const url = served.url + rel
+    const { revealFirst, callPanel } = panelFor(sessionId, signal)
     await revealFirst()
-    let clientId = await pickClientId()
-    // The click may have just focused the sidebar tab; give the panel a moment to mount and poll.
-    for (let attempt = 0; attempt < 20 && clientId === null; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 250))
-      clientId = await pickClientId()
-    }
-    if (clientId === null) throw new Error('Agent 浏览器面板没有连接：请先打开右侧边栏的「Agent 浏览器」标签。')
-    const outcome = await broker.call(clientId, { kind: 'openPreview', url, annotate: true }, 60_000)
-    if (outcome === undefined || outcome.ok !== true) throw new Error('打开预览失败：' + String((outcome && outcome.error) || 'unknown'))
-    return { url, tabId: (outcome.value && outcome.value.tabId) || null, root: served.root, annotation: (outcome.value && outcome.value.annotation) || null }
+    const result = await callPanel({ kind: 'openPreview', url, annotate: true }, 60_000, '打开预览')
+    return { url, tabId: result?.tabId ?? null, root: served.root, annotation: result?.annotation ?? null }
   }
 
   const contentType = (file) => ({
@@ -491,8 +574,8 @@ export function apply(ctx) {
       path: { type: 'string', description: 'Absolute path of the local file to preview (HTML or image).' },
     }, ['path']),
     output: { schema: { type: 'object', additionalProperties: true }, render: renderJson },
-    async execute(args) {
-      return await openPreviewInPanel(String(args.path ?? ''))
+    async execute(args, exec) {
+      return await openPreviewInPanel(String(args.path ?? ''), exec?.agent?.id, exec?.signal)
     },
   })
 
@@ -504,7 +587,7 @@ export function apply(ctx) {
       output: { schema: { type: 'object', additionalProperties: true }, render: renderJson },
       async execute(args, exec) {
         if (exec !== undefined && exec.signal !== undefined && exec.signal.aborted) throw new Error('cancelled')
-        return await run(args ?? {})
+        return await run(args ?? {}, panelFor(exec?.agent?.id, exec?.signal))
       },
     })
   }
@@ -514,7 +597,7 @@ export function apply(ctx) {
     'Open a new tab in the sidebar agent browser and load a URL (defaults to a blank tab). Returns the tab id, URL, and title.',
     { url: { type: 'string', description: 'Absolute http(s) URL to open.' } },
     [],
-    async (args) => {
+    async (args, { revealFirst, callPanel }) => {
       await revealFirst()
       return callPanel({ kind: 'open', url: typeof args.url === 'string' ? args.url : undefined }, 45_000, '打开标签页')
     },
@@ -525,7 +608,8 @@ export function apply(ctx) {
     'List the sidebar browser tabs with their ids, URLs, and titles.',
     {},
     [],
-    async () => {
+    async (_args, { connect, callPanel }) => {
+      if (await connect(false) === null) return { activeTabId: null, tabs: [] }
       const status = await callPanel({ kind: 'status' }, 15_000, '读取标签页')
       return { activeTabId: status.activeTabId ?? null, tabs: status.tabs ?? [] }
     },
@@ -536,7 +620,7 @@ export function apply(ctx) {
     'Make a sidebar browser tab the active one.',
     { tabId: { type: 'string', description: 'Tab id to activate, from browser_tabs or browser_open.' } },
     ['tabId'],
-    async (args) => callPanel({ kind: 'switch', tabId: args.tabId }, 15_000, '切换标签页'),
+    async (args, { callPanel }) => callPanel({ kind: 'switch', tabId: args.tabId }, 15_000, '切换标签页'),
   )
 
   definePageTool(
@@ -548,10 +632,13 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     ['action'],
-    async (args) => {
+    async (args, { connect, ensureTab, callPanel }) => {
+      if (args.action === 'stop' || args.action === 'status') {
+        const stopping = args.action === 'stop'
+        if (await connect(false) === null) return stopping ? { stopped: true } : { overlay: null, reason: 'no-tab' }
+        return callPanel({ kind: `annotate.${args.action}`, tabId: args.tabId }, 15_000, stopping ? '退出批注' : '读取批注状态')
+      }
       const tabId = args.tabId ?? await ensureTab()
-      if (args.action === 'stop') return callPanel({ kind: 'annotate.stop', tabId }, 15_000, '退出批注')
-      if (args.action === 'status') return callPanel({ kind: 'annotate.status', tabId }, 15_000, '读取批注状态')
       if (args.action === 'simulate') return callPanel({ kind: 'annotate.simulate', tabId, note: args.note }, 15_000, '模拟批注')
       return callPanel({ kind: 'annotate.start', tabId }, 20_000, '开启批注')
     },
@@ -562,7 +649,10 @@ export function apply(ctx) {
     'Close a sidebar browser tab (defaults to the active tab).',
     { tabId: { type: 'string', description: 'Tab id to close; defaults to the active tab.' } },
     [],
-    async (args) => callPanel({ kind: 'close', tabId: args.tabId }, 30_000, '关闭标签页'),
+    async (args, { connect, callPanel }) => {
+      if (await connect(false) === null) return { closed: false }
+      return callPanel({ kind: 'close', tabId: args.tabId }, 30_000, '关闭标签页')
+    },
   )
 
   definePageTool(
@@ -573,7 +663,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the first tab.' },
     },
     ['url'],
-    async (args) => {
+    async (args, { ensureTab, callPanel }) => {
       const tabId = args.tabId ?? await ensureTab()
       return callPanel({ kind: 'navigate', tabId, url: args.url }, 45_000, '导航')
     },
@@ -585,7 +675,7 @@ export function apply(ctx) {
       `${label} the sidebar browser tab.`,
       { tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' } },
       [],
-      async (args) => {
+      async (args, { ensureTab, callPanel }) => {
         const tabId = args.tabId ?? await ensureTab()
         return callPanel({ kind, tabId }, 30_000, label)
       },
@@ -601,7 +691,7 @@ export function apply(ctx) {
       maxChars: { type: 'number', description: 'Character budget for the snapshot text (default 8000).' },
     },
     [],
-    async (args) => {
+    async (args, { ensureTab, callPanel }) => {
       const tabId = args.tabId ?? await ensureTab()
       return callPanel({
         kind: 'snapshot',
@@ -620,7 +710,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     ['ref'],
-    async (args) => callPanel({ kind: 'click', ref: args.ref, tabId: args.tabId }, 30_000, '点击'),
+    async (args, { callPanel }) => callPanel({ kind: 'click', ref: args.ref, tabId: args.tabId }, 30_000, '点击'),
   )
 
   definePageTool(
@@ -633,7 +723,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     ['ref', 'text'],
-    async (args) => callPanel({ kind: 'type', ref: args.ref, text: args.text, submit: args.submit === true, tabId: args.tabId }, 30_000, '输入'),
+    async (args, { callPanel }) => callPanel({ kind: 'type', ref: args.ref, text: args.text, submit: args.submit === true, tabId: args.tabId }, 30_000, '输入'),
   )
 
   definePageTool(
@@ -644,7 +734,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     ['key'],
-    async (args) => callPanel({ kind: 'press', key: args.key, tabId: args.tabId }, 30_000, '按键'),
+    async (args, { callPanel }) => callPanel({ kind: 'press', key: args.key, tabId: args.tabId }, 30_000, '按键'),
   )
 
   definePageTool(
@@ -656,7 +746,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     [],
-    async (args) => callPanel({
+    async (args, { callPanel }) => callPanel({
       kind: 'scroll',
       dy: typeof args.dy === 'number' ? args.dy : 600,
       ref: typeof args.ref === 'string' ? args.ref : undefined,
@@ -674,7 +764,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     [],
-    async (args) => callPanel({
+    async (args, { callPanel }) => callPanel({
       kind: 'waitFor',
       text: args.text,
       selector: args.selector,
@@ -691,7 +781,7 @@ export function apply(ctx) {
       tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' },
     },
     ['expression'],
-    async (args) => {
+    async (args, { ensureTab, callPanel }) => {
       const tabId = args.tabId ?? await ensureTab()
       const value = await callPanel({ kind: 'eval', script: args.expression, tabId }, 30_000, '页面求值')
       return { value: value.value }
@@ -703,14 +793,13 @@ export function apply(ctx) {
     'Capture the visible page as a PNG written under the DSH home shots directory, and return its path, URL, and title. Read the file to inspect the image.',
     { tabId: { type: 'string', description: 'Target tab; defaults to the active tab.' } },
     [],
-    async (args) => {
+    async (args, { ensureTab, callPanel, revealFirst }) => {
       const tabId = args.tabId ?? await ensureTab()
       let value = await callPanel({ kind: 'screenshot', tabId }, 45_000, '截图')
       if (String(value.base64 ?? '') === '') {
         // A retained-but-hidden panel renders no frame; reveal it and retry once.
         await revealFirst()
-        const clientId = await pickClientId()
-        if (clientId !== null) await broker.call(clientId, { kind: 'switch', tabId }, 10_000)
+        await callPanel({ kind: 'switch', tabId }, 10_000, '切换标签页')
         await new Promise(resolve => setTimeout(resolve, 350))
         value = await callPanel({ kind: 'screenshot', tabId }, 45_000, '截图')
       }
