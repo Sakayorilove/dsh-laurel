@@ -1,11 +1,3 @@
-/**
- * dsh-agent-browser — client half (P1 skeleton).
- *
- * Registers the `agent-browser` sidebar tab type and runs the command loop that
- * the host tools drive. All page access goes through the renderer-owned
- * <webview>: the desktop shell approves one guest per lease, and everything the
- * host needs is a script the renderer runs inside that guest.
- */
 window.__ModuleLoader__.load({
   id: 'dsh-agent-browser',
   factory(require) {

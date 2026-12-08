@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-browser",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "右侧栏里可被 Agent 操作的浏览器：Playwright-MCP 风格的页面工具驱动一个租借的 Electron <webview>。",
   "license": "MIT",
   "type": "module",

@@ -473,18 +473,28 @@ export function apply(ctx) {
   // preview cannot host the annotation layer, so local HTML/images are served
   // over loopback and opened in the agent browser instead.
   let localPreview
+  let previewOperation = Promise.resolve()
+
+  const changeLocalPreview = (operation) => {
+    const pending = previewOperation.then(operation)
+    previewOperation = pending.catch(() => {})
+    return pending
+  }
 
   const closeLocalPreview = () => new Promise((resolveClose) => {
     if (localPreview === undefined) { resolveClose(); return }
     const server = localPreview.server
     localPreview = undefined
     server.close(() => resolveClose())
+    // An unfinished browser request can keep close() pending after the port stops listening.
+    server.closeAllConnections()
   })
 
-  ctx.effect(() => () => { void closeLocalPreview() }, 'agent-browser: local preview server')
+  const stopLocalPreview = () => changeLocalPreview(closeLocalPreview)
+  ctx.effect(() => () => { void stopLocalPreview() }, 'agent-browser: local preview server')
 
   /** Start (or reuse) the loopback static server for one directory. */
-  const ensureLocalDir = async (dirPath) => {
+  const ensureLocalDir = (dirPath) => changeLocalPreview(async () => {
     const root = resolve(dirPath)
     const info = await stat(root).catch(() => null)
     if (info === null || !info.isDirectory()) throw new Error('目录不存在或不是目录: ' + root)
@@ -513,7 +523,7 @@ export function apply(ctx) {
     const port = typeof address === 'object' && address !== null ? address.port : 0
     localPreview = { server, root, port, url: `http://127.0.0.1:${port}/` }
     return localPreview
-  }
+  })
 
   /** Serve one file's directory, then drive the sidebar browser to open it with annotation on. */
   async function openPreviewInPanel(filePath, sessionId, signal) {
@@ -558,8 +568,11 @@ export function apply(ctx) {
     output: { schema: { type: 'object', additionalProperties: true }, render: renderJson },
     async execute(args) {
       const action = String(args.action ?? '')
-      if (action === 'stop') { await closeLocalPreview(); return { running: false } }
-      if (action === 'status') return { running: localPreview !== undefined, url: localPreview?.url ?? null, root: localPreview?.root ?? null, port: localPreview?.port ?? null }
+      if (action === 'stop') { await stopLocalPreview(); return { running: false } }
+      if (action === 'status') {
+        await previewOperation
+        return { running: localPreview !== undefined, url: localPreview?.url ?? null, root: localPreview?.root ?? null, port: localPreview?.port ?? null }
+      }
       if (action !== 'start') throw new Error('action must be start | stop | status')
       if (typeof args.dir !== 'string' || args.dir.trim() === '') throw new Error('start 需要 dir：要预览的绝对目录')
       const served = await ensureLocalDir(args.dir.trim())
