@@ -154,7 +154,23 @@
         "en": "Keeps sourced experience, resumes the current task, and manages revisable understanding."
       },
       "defaultOn": false,
-      "releases": []
+      "releases": [
+        {
+          "version": "0.7.0-r.32",
+          "sha256": "59f6f50895f70d817d34d526047ac1bb992f1482b5ddbdeba5c5bd756af65ef5",
+          "bytes": 1131384,
+          "url": "https://github.com/Sakayorilove/dsh-laurel/releases/download/v0.7.0-r.32/origin-stone-0.7.0-r.32.lmod",
+          "centerApi": 1,
+          "hostVersions": [
+            "0.2.2-rc.5"
+          ],
+          "dependencies": [],
+          "notes": "源石 r32 减少长会话和工具密集任务的输入占用，原文可按版本回读。适配 DSH 0.2.2-rc.5。",
+          "dataSchema": 1,
+          "published": true,
+          "allowPrerelease": true
+        }
+      ]
     },
     {
       "id": "agent-browser",
