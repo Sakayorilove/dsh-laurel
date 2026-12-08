@@ -114,6 +114,7 @@ contextRetainToolRounds: Schema.number().min(-1).max(64).default(FEATURE_DEFAULT
   management: Schema.boolean().default(true),
   aiProvider: Schema.string().default(''),
   aiModel: Schema.string().default(''),
+  auxiliaryCallsEnabled: Schema.boolean().default(true),
   workModesEnabled: Schema.boolean().default(true),
   contextualRecallEnabled: Schema.boolean().default(true),
   experienceLearningEnabled: Schema.boolean().default(true),
@@ -122,7 +123,7 @@ contextRetainToolRounds: Schema.number().min(-1).max(64).default(FEATURE_DEFAULT
   resultReductionEnabled: Schema.boolean().default(true),
   contextProjectLargeLogs: Schema.boolean().default(true),
   contextProjectLargeReads: Schema.boolean().default(true),
-  contextCompactReadCards: Schema.boolean().default(false),
+  contextCompactReadCards: Schema.boolean().default(true),
   cachedPreparationEnabled: Schema.boolean().default(true),
   workModeCandidateLimit: Schema.natural().min(1).max(80).default(40),
   workModeMaxPages: Schema.natural().min(1).max(16).default(4),
@@ -135,6 +136,8 @@ contextRetainToolRounds: Schema.number().min(-1).max(64).default(FEATURE_DEFAULT
   maxEventBytes: Schema.natural().min(1024).max(8388608).default(524288),
   archiveMaxBytes: Schema.natural().min(1024).max(8388608).default(8388608),
   archiveChunkBytes: Schema.natural().min(4096).max(1048576).default(524288),
+  archiveHighWaterBytes: Schema.natural().max(Number.MAX_SAFE_INTEGER).default(0),
+  archiveMinFreeBytes: Schema.natural().max(Number.MAX_SAFE_INTEGER).default(0),
   maxRequestBytes: Schema.natural().min(1024).max(16777216).default(1048576),
 })
 

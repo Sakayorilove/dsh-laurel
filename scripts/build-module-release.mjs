@@ -14,6 +14,7 @@ import { externalOutput } from './private-output.mjs'
 
 export const ROOT = fileURLToPath(new URL('../', import.meta.url))
 const json = path => JSON.parse(readFileSync(path, 'utf8'))
+const originStonePreviews = new Set(['0.7.0-alpha.19-curation.10', '0.7.0-r.32'])
 export function seedCatalog() {
   return { schema: 1, center: { id: 'laurel-center', dir: 'laurel-center', entry: 'laurel-center', settingsId: 'laurel-center', category: 'foundation', title: { zh: 'Laurel 控制中心', en: 'Laurel Center' }, desc: { zh: '模块商店、开关与独立更新。', en: 'Module store, switches and independent updates.' }, releases: [] }, modules: SUB_PLUGINS.map(p => ({ ...p, releases: [] })) }
 }
@@ -56,7 +57,7 @@ export function buildRelease(out, { root = ROOT, published = false, centerFile, 
     const artifact = moduleArchive(row,root), file = row.id + '-' + artifact.version + '.lmod'
     const publishedHosts = MERGED_MODULE_HOST_VERSIONS[row.id] ?? SUPPORTED_HOST_VERSIONS
     const record = release(file, artifact.version, artifact.bytes, artifact.dependencies, publishedHosts)
-    if (row.id === 'origin-stone' && artifact.version === '0.7.0-alpha.19-curation.10') record.allowPrerelease = true
+    if (row.id === 'origin-stone' && originStonePreviews.has(artifact.version)) record.allowPrerelease = true
     writeFileSync(join(out,file),artifact.bytes)
     merge(row, record)
   }

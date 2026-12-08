@@ -29,6 +29,9 @@ export function usageAnalytics(rows, samples) {
     calls.push({ id: row.id, at: row.at, purpose, label: PURPOSES[purpose] || purpose, provider: row.provider, model: row.model,
       session: row.scope.session, outcome: row.outcome, usageStatus: row.usageStatus, usage: row.usage,
       cny: billing?.complete ? billing.cny : null, price: row.priceSnapshot, elapsedMs: row.elapsedMs,
+      costBasis: billing?.complete ? 'provider-usage-rated-estimate' : 'unavailable',
+      ...(row.attemptId === undefined ? {} : { attemptId: row.attemptId }),
+      ...(row.preparationId === undefined ? {} : { preparationId: row.preparationId }),
       ...(row.firstTextMs === undefined ? {} : { firstTextMs: row.firstTextMs }),
       ...(row.firstToolCallMs === undefined ? {} : { firstToolCallMs: row.firstToolCallMs }) });
     if (calls.length > 200) { calls.sort((a, b) => b.at.localeCompare(a.at)); calls.length = 200; }

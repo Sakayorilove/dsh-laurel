@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const pin = r => ({ id: r.id, version: r.version, hash: r.hash });
+function sourceSnippet(record, quote) {
+  const start = typeof quote === 'string' && quote.trim() && quote.length <= 1600 ? record?.body.indexOf(quote) : -1;
+  if (start === undefined || start < 0) return null;
+  return { recordId: record.id, quote, source: { ...pin(record), start, end: start + quote.length } };
+}
 const applicability = r => [r.subject, r.kind, r.scope, r.environment, r.metadata.claimType, r.metadata.preferenceKey,
   r.metadata.conditions ?? [], r.metadata.applicability ?? {}, r.times.validFrom, r.times.validTo, r.times.event, r.times.spoken];
 
@@ -16,9 +21,16 @@ export class KnowledgeOrganization {
     const item = this.store.read(id, access);
     if (!item || item.record.metadata.view !== 'memory-map' || item.status !== 'verified') throw new Error('Organized topic is stale or unavailable; use exact record search');
     const data = JSON.parse(item.record.body), records = data.records.map(ref => this.store.read(ref.id, access));
-    if (records.some((i, n) => !i || i.status !== 'verified' || i.record.version !== data.records[n].version || i.record.status !== 'active')) throw new Error('Organized topic changed; rebuild or search originals');
+    if (records.some((i, n) => !i || i.status !== 'verified' || i.record.version !== data.records[n].version
+      || i.record.hash !== data.records[n].hash || i.record.status !== 'active')) throw new Error('Organized topic changed; rebuild or search originals');
     const ids = new Set(records.map(i => i.record.id));
-    return { id, title: data.topic, aliases: data.aliases, summary: data.summary, relations: data.relations.filter(e => ids.has(e.from) && ids.has(e.to)),
+    // Derive locators from the authorized current records, including for maps persisted by older versions.
+    const summary = data.summary.map(({ recordId, quote }) => {
+      const snippet = sourceSnippet(records.find(row => row.record.id === recordId)?.record, quote);
+      if (!snippet) throw new Error('Organized topic has an invalid source snippet');
+      return snippet;
+    });
+    return { id, title: data.topic, aliases: data.aliases, summary, relations: data.relations.filter(e => ids.has(e.from) && ids.has(e.to)),
       sections: { assertions: records.filter(i => i.record.kind === 'CLAIM').map(i => ({ ...pin(i.record), title: i.record.title, body: i.record.body, scope: i.record.scope, times: i.record.times, sources: i.record.sources })),
         decisions: [], procedures: records.filter(i => i.record.kind !== 'CLAIM').map(i => ({ ...pin(i.record), title: i.record.title, body: i.record.body, scope: i.record.scope, sources: i.record.sources })) },
       pending: [], originals: [...new Map(records.flatMap(i => this.engine.memory.evidence(i.record, access)).map(r => [r.id, { ...pin(r), title: r.title }])).values()],
@@ -48,16 +60,17 @@ export class KnowledgeOrganization {
       const aliases = group.aliases ?? [], relations = group.relations ?? [], summary = group.summary ?? [];
       if (!Array.isArray(aliases) || aliases.length > 12 || aliases.some(s => typeof s !== 'string' || !s.trim() || s.length > 100)
         || !Array.isArray(relations) || relations.length > 60 || !Array.isArray(summary) || summary.length > 12) throw new Error('Organization exceeds bounded schema');
-      for (const s of summary) {
-        const r = selected.find(r => r.id === s.recordId);
-        if (!r || typeof s.quote !== 'string' || !s.quote.trim() || s.quote.length > 1600 || !r.body.includes(s.quote)) throw new Error('Summary must contain exact source snippets');
-      }
+      const snippets = summary.map(({ recordId, quote }) => {
+        const snippet = sourceSnippet(selected.find(record => record.id === recordId), quote);
+        if (!snippet) throw new Error('Summary must contain exact source snippets');
+        return snippet;
+      });
       for (const edge of relations) {
         const left = selected.find(r => r.id === edge.from), right = selected.find(r => r.id === edge.to);
         if (!left || !right || edge.from === edge.to || !['equivalent', 'complements', 'alternative', 'conflict', 'condition'].includes(edge.type)) throw new Error('Invalid organization relation');
         if (edge.type === 'equivalent' && hash(applicability(left)) !== hash(applicability(right))) throw new Error('Cannot merge distinct subjects, times or applicability');
       }
-      return { topic: group.topic.trim(), aliases, records: selected.map(pin), summary: summary.map(s => ({ recordId: s.recordId, quote: s.quote })), relations,
+      return { topic: group.topic.trim(), aliases, records: selected.map(pin), summary: snippets, relations,
         coverage: { selectedIds: records.map(r => r.id), includedIds: group.recordIds, exhaustive: false, missingIds: records.filter(r => !group.recordIds.includes(r.id)).map(r => r.id) } };
     });
     const maps = this.store._transaction(() => {

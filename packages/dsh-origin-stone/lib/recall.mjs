@@ -344,6 +344,20 @@ function recallAnchor(full, query) {
     .sort((a,b) => b.phrase-a.phrase || b.score-a.score || a.index-b.index)[0].index;
 }
 
+function directRecordQuery(original, query) {
+  const hay = `${original?.title ?? ''} ${original?.body ?? ''}`.toLowerCase();
+  if (!hay) return false;
+  const text = String(query ?? '').toLowerCase();
+  const terms = new Set([...tokens(text), ...(text.match(/[a-z0-9_:.@-]{3,}/gu) ?? [])]);
+  return [...terms].some(term => term.length >= 2 && hay.includes(term));
+}
+function projectedSource(source, direct) {
+  if (direct || !source || typeof source !== 'object') return source;
+  const start = Number.isSafeInteger(source.start) ? source.start : 0;
+  const end = Number.isSafeInteger(source.end) ? source.end
+    : start + (typeof source.quote === 'string' ? source.quote.length : 0);
+  return { id: source.id, version: source.version, start, end };
+}
 /** A projection of an original, not a newly authored summary. Offsets are UTF-16 string offsets. */
 export function recallProjection(value, original, query = '', maxCharacters = original.body.length, anchor) {
   const full = original.body;
@@ -367,7 +381,10 @@ export function recallProjection(value, original, query = '', maxCharacters = or
   if (original.mode && original.mode !== 'real') result.mode = original.mode;
   if (meta.synthetic === true) result.synthetic = true;
   if (start || end !== full.length) result.excerpt = { start, end, totalCharacters: full.length, complete: false, read: 'Use read with this id for the original.' };
-  if (value.sources?.length) result.sources = value.sources;
+  if (value.sources?.length) {
+    const direct = directRecordQuery(original, query);
+    result.sources = value.sources.map(source => projectedSource(source, direct));
+  }
   for (const field of ['reasons', 'currentPreference', 'taskId', 'flow', 'currentTask', 'taskCandidateOnly', 'triggeredIntents', 'intentAuthorization',
     'retrieval', 'workMode', 'methodAssessment', 'automaticExecution', 'independentSupport', 'provenance', 'auditOnly', 'applicability', 'referenceOnly']) {
     if (value[field] !== undefined && (field !== 'reasons' || value.status !== 'verified')) result[field] = value[field];
@@ -375,16 +392,47 @@ export function recallProjection(value, original, query = '', maxCharacters = or
   return result;
 }
 
+/** Compact only the automatic work package; explicit recall keeps its complete projection. */
+export function contextRecallProjection(value, original, query, maxCharacters, anchor) {
+  const full = recallProjection(value, original, query, maxCharacters, anchor);
+  if (original.kind !== 'CLAIM' || full.observationOnly) return full;
+
+  const { kind, title, status, state, subject, time, body, sources, ...reference } = full;
+  const originalSources = Array.isArray(value.sources) ? value.sources : [];
+  if (value.referenceOnly) {
+    return { ...reference, ...(originalSources.length
+      ? { sources: originalSources.map(source => projectedSource(source, false)) } : {}) };
+  }
+  const direct = Buffer.byteLength(body, 'utf8') <= 160 && directRecordQuery(original, query);
+  const compactSources = originalSources.map(source => {
+    const locator = projectedSource(source, false);
+    return direct && typeof source?.quote === 'string' ? { ...locator, quote: source.quote } : locator;
+  });
+  return { ...reference, body, ...(compactSources.length ? { sources: compactSources } : {}) };
+}
+
+/** Keep literal text and its source span when the regular notice has no room. */
+export function boundedContextRecallProjection(value, original, query, maxCharacters, anchor) {
+  const projection = contextRecallProjection(value, original, query, maxCharacters, anchor);
+  if (original.kind !== 'CLAIM' || projection.referenceOnly || projection.observationOnly) return projection;
+  const { eventType, currentPreference, sources, ...record } = projection;
+  return {
+    ...record,
+    ...(currentPreference ? { currentPreference: { key: currentPreference.key, status: currentPreference.status } } : {}),
+    ...(sources?.length ? { sources: sources.map(source => source.quote === record.body ? projectedSource(source, false) : source) } : {}),
+  };
+}
+
 /** Fit a source-pinned projection into a conservative UTF-8 budget without silent truncation. */
-export function fitRecallProjection(value, original, query, budget, wrap = result => result) {
+export function fitRecallProjection(value, original, query, budget, wrap = result => result, project = recallProjection) {
   const fits = projection => Buffer.byteLength(JSON.stringify(wrap(projection)) + '\n') + 16 <= budget;
-  const full = recallProjection(value, original, query);
+  const full = project(value, original, query);
   if (fits(full)) return full;
   if (original.kind !== 'E') return null; // Do not silently truncate constraints or task contracts.
   const anchor = recallAnchor(original.body, query);
   let low = 1, high = original.body.length - 1, selected = null;
   while (low <= high) {
-    const middle = Math.floor((low + high) / 2), projection = recallProjection(value, original, query, middle, anchor);
+    const middle = Math.floor((low + high) / 2), projection = project(value, original, query, middle, anchor);
     if (fits(projection) && projection.body.length) { selected = projection; low = middle + 1; } else high = middle - 1;
   }
   return selected;

@@ -56,6 +56,8 @@ export class ContextAccounting {
       CREATE INDEX IF NOT EXISTS context_samples_session ON context_samples(owner,domain,mode,session);
       CREATE TABLE IF NOT EXISTS context_compressions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL, mode TEXT NOT NULL, session TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS context_compressions_session ON context_compressions(owner,domain,mode,session);
+      CREATE INDEX IF NOT EXISTS context_compressions_native ON context_compressions(owner,domain,mode,session,json_extract(data,'$.compactionId')) WHERE json_extract(data,'$.status')='committed';
+      CREATE INDEX IF NOT EXISTS context_compressions_block ON context_compressions(owner,domain,mode,session,json_extract(data,'$.blockId')) WHERE json_extract(data,'$.status')='committed';
       CREATE TABLE IF NOT EXISTS context_events(id TEXT PRIMARY KEY, owner TEXT NOT NULL, domain TEXT NOT NULL, mode TEXT NOT NULL, session TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS context_events_session ON context_events(owner,domain,mode,session);`);
   }
@@ -145,6 +147,8 @@ export class ContextAccounting {
     const price = label(provider) && label(model) ? this.resolvePrice(provider, model, access, at) : null;
     const row = { ...identity(access), scope, id: `compression-${hash([access.owner, access.domain, access.mode ?? 'real', access.session, input.id])}`,
       at, status: 'pending', compressor: 'origin-stone', beforeTokens: input.beforeTokens, afterTokens: null,
+      ...(typeof input.preparationId === 'string' && /^[a-f0-9]{64}$/u.test(input.preparationId) ? { preparationId: input.preparationId } : {}),
+      ...(label(input.previousMainAttemptId) ? { previousMainAttemptId: input.previousMainAttemptId } : {}),
       ...(label(provider) && label(model) ? { provider, model } : {}),
       inputQuote: ordinaryInputQuote(provider, model, price) };
     return this._insert('context_compressions', row, access);
@@ -156,13 +160,28 @@ export class ContextAccounting {
     if (!stored) return false;
     const row = JSON.parse(stored.data);
     if (row.status !== 'pending' || !permits(row, this.store.scope.resolve(access), this.store.owner, this.store.domain)) return false;
-    row.status = ['committed', 'preparing', 'failed', 'cancelled', 'no-benefit', 'native-switched-checkpoint-unavailable'].includes(input.status) ? input.status : 'failed';
-    for (const key of ['requestId', 'blockId', 'trigger']) if (label(input[key])) row[key] = input[key];
+    row.status = ['committed', 'preparing', 'deferred', 'stale-candidate', 'failed', 'cancelled', 'no-benefit', 'native-switched-checkpoint-unavailable'].includes(input.status) ? input.status : 'failed';
+    if (row.status === 'deferred' && ['hot-path-budget', 'quality-summary-budget', 'cold-summary-payback-insufficient'].includes(input.reason)) row.reason = input.reason;
+    if (row.status === 'stale-candidate' && input.reason === 'sources-changed') row.reason = input.reason;
+    for (const key of ['requestId', 'blockId', 'compactionId', 'trigger']) if (label(input[key])) row[key] = input[key];
     for (const key of ['start', 'end']) if (count(input[key])) row[key] = input[key];
     row.afterTokens = count(input.afterTokens) ? input.afterTokens : null;
     this.store.db.prepare('UPDATE context_compressions SET data=? WHERE id=?').run(JSON.stringify(row), id);
     this.reportCache.clear();
     return true;
+  }
+  linkFirstMainAttempt(compactionId, attemptId, access) {
+    if (this.closed || !label(compactionId) || !label(attemptId)) return false;
+    const scope = this._scope(access);
+    // The native checkpoint must actually occur in this projected request. Preserve
+    // the first matching attempt even when a provider retries or the host restarts.
+    const updated = this.store.db.prepare(`UPDATE context_compressions SET data=json_set(data,'$.firstMainAttemptId',?)
+      WHERE owner=? AND domain=? AND mode=? AND session=? AND json_extract(data,'$.compactionId')=?
+      AND json_extract(data,'$.status')='committed' AND json_extract(data,'$.firstMainAttemptId') IS NULL
+      AND json_extract(data,'$.scope.project')=? AND json_extract(data,'$.scope.workspace')=?`)
+      .run(attemptId, access.owner, access.domain, access.mode ?? 'real', access.session, compactionId, scope.project, scope.workspace);
+    if (updated.changes) this.reportCache.clear();
+    return updated.changes > 0;
   }
   _selected(row, access, options = {}) {
     if (row.owner !== access.owner || row.domain !== access.domain || row.mode !== (access.mode ?? 'real')) return false;
@@ -182,6 +201,17 @@ export class ContextAccounting {
     if (!['request', 'read', 'recall', 'recovery', 'conflict', 'guidance', 'fold', 'collaboration'].includes(input.kind) || !/^[a-z][a-z-]{0,63}$/u.test(input.status ?? '')) throw new TypeError('Invalid context event');
     const row = { ...identity(access), scope, id: input.requestId ? hash([access.owner, access.domain, access.mode, access.session, input.requestId]) : randomUUID(), at: new Date().toISOString(), kind: input.kind, status: input.status };
     for (const key of ['trigger', 'candidateId', 'blockId', 'code', 'compactionId']) if (label(input[key])) row[key] = input[key];
+    if (row.kind === 'read' && row.status === 'read' && row.blockId) {
+      const commit = this.store.db.prepare(`SELECT id, json_extract(data,'$.compactionId') AS compactionId
+        FROM context_compressions WHERE owner=? AND domain=? AND mode=? AND session=?
+        AND json_extract(data,'$.blockId')=? AND json_extract(data,'$.status')='committed'
+        AND json_extract(data,'$.scope.project')=? AND json_extract(data,'$.scope.workspace')=?`)
+        .get(access.owner, access.domain, access.mode ?? 'real', access.session, row.blockId, scope.project, scope.workspace);
+      if (commit) {
+        row.compressionId = commit.id;
+        if (commit.compactionId) row.compactionId = commit.compactionId;
+      }
+    }
     if(['source-validation','preparation','native-commit','checkpoint'].includes(input.stage)) row.stage=input.stage;
       if (summaryIssues.includes(input.validationIssue)) row.validationIssue = input.validationIssue;
     for (const key of ['tokens', 'beforeTokens', 'count', 'epoch', 'sources', 'completedSegments', 'totalSegments', 'retryAfterMs', 'editIndex', 'elapsedMs', 'projectedCacheBps', 'keepCount', 'paybackRequests', 'batches', 'originalTokens',

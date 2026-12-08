@@ -1326,38 +1326,64 @@ export class StoneStore {
   }
 
   /** Reclaim WAL space when no long reader is active. Safe to call while the vault is open. */
-  checkpoint(mode = 'PASSIVE') {
+  checkpoint(mode = 'PASSIVE', { wait = true } = {}) {
     if (this.closed) throw new StoneError('CLOSED', 'Vault is closed.');
     const statement = mode === 'TRUNCATE' ? 'TRUNCATE' : 'PASSIVE';
-    return this.db.prepare(`PRAGMA wal_checkpoint(${statement})`).get();
+    const checkpoint = this.db.prepare(`PRAGMA wal_checkpoint(${statement})`);
+    if (wait) return checkpoint.get();
+    const { timeout } = this.db.prepare('PRAGMA busy_timeout').get();
+    this.db.exec('PRAGMA busy_timeout=0');
+    try { return checkpoint.get(); }
+    finally { this.db.exec(`PRAGMA busy_timeout=${timeout}`); }
   }
 
   /**
    * Retire the legacy `revisions` table.
    *
-   * Every row it holds is a superseded version that also exists in `commits`,
-   * which is now the only history read path, so the whole table is reclaimable
-   * rather than only the copies of current rows. Bounded like the rest of idle
-   * maintenance, so a large vault is cleared over several passes.
+   * A row is eligible only when a commit contains the same identity and bytes.
+   * Count eligible rows in the preview and delete them in bounded batches.
    */
   compactRevisions({ limit = 5000, dryRun = false } = {}) {
     if (this.closed) throw new StoneError('CLOSED', 'Vault is closed.');
-    if (dryRun) return { planned: this.db.prepare('SELECT COUNT(*) AS count FROM revisions').get().count };
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100000) throw new StoneError('INVALID_INPUT', 'Invalid revision compaction batch.');
+    if (!dryRun && (!Number.isSafeInteger(limit) || limit < 1 || limit > 100000)) {
+      throw new StoneError('INVALID_INPUT', 'Invalid revision compaction batch.');
+    }
+    const matching = `FROM revisions r WHERE EXISTS (
+      SELECT 1 FROM commits c WHERE c.id=r.id AND c.version=r.version AND c.data=r.data
+    )`;
+    if (dryRun) {
+      if (!this.historyContent.active) {
+        return { planned: this.db.prepare(`SELECT COUNT(*) AS count ${matching}`).get().count };
+      }
+      let planned = 0;
+      for (const _rowid of this.#matchingPackedRevisions()) planned++;
+      return { planned };
+    }
     return this._transaction(() => {
       if (!this.historyContent.active) {
-        const result = this.db.prepare(`DELETE FROM revisions WHERE rowid IN (SELECT r.rowid FROM revisions r
-          WHERE EXISTS (SELECT 1 FROM commits c WHERE c.id=r.id AND c.version=r.version AND c.data=r.data) ORDER BY r.rowid LIMIT ?)`).run(limit);
+        const result = this.db.prepare(`DELETE FROM revisions WHERE rowid IN (
+          SELECT r.rowid ${matching} ORDER BY r.rowid LIMIT ?
+        )`).run(limit);
         return { deleted: result.changes };
       }
-      const current = this.db.prepare(this.historyContent.select('', 'WHERE c.id=? AND c.version=?'));
+      const eligible = [];
+      for (const rowid of this.#matchingPackedRevisions()) {
+        eligible.push(rowid);
+        if (eligible.length === limit) break;
+      }
       const remove = this.db.prepare('DELETE FROM revisions WHERE rowid=?');
       let deleted = 0;
-      for (const ref of this.db.prepare('SELECT rowid,id,version,data FROM revisions ORDER BY rowid LIMIT ?').all(limit)) {
-        if (current.all(ref.id, ref.version).some(row => this.historyContent.read(row) === ref.data)) deleted += remove.run(ref.rowid).changes;
-      }
+      for (const rowid of eligible) deleted += remove.run(rowid).changes;
       return { deleted };
     });
+  }
+
+  *#matchingPackedRevisions() {
+    const commits = this.db.prepare(this.historyContent.select('', 'WHERE c.id=? AND c.version=?'));
+    for (const revision of this.db.prepare('SELECT rowid,id,version,data FROM revisions ORDER BY rowid').iterate()) {
+      const sameBytes = commits.all(revision.id, revision.version).some(row => this.historyContent.read(row) === revision.data);
+      if (sameBytes) yield revision.rowid;
+    }
   }
 
   /** Bounded cleanup, intended for idle maintenance rather than a request path. */

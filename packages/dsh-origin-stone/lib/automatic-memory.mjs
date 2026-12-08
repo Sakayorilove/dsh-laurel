@@ -15,6 +15,19 @@ export const memoryReviewInput = (target, originals) => ({
     session: r.metadata?.session, scope: r.scope, times: r.times, environment: r.environment })) });
 const intent = isIntentMemory;
 
+/** A local exception marker, not any incidental use of “本次” in a lasting rule. */
+export const isLocalExceptionText = text => {
+  const value = String(text ?? '');
+  if (/(?:下不为例|仅此一次|只此一次|仅此|仅限这次|仅限本次|本次例外|这次例外|此次例外|今次例外|one[- ]off|only this time|exactly once)/iu.test(value)) return true;
+  const pronoun = /(?:本次|这次|此次|这回|此回|only this|this time)/giu;
+  const exception = /(?:可以|允许|不用|无需|不必|不要|不需要|跳过|忽略|例外|破例|特殊|临时|暂不|先不|仅此|只此|下不为例|only|skip|ignore|except|instead|bypass)/iu;
+  for (const match of value.matchAll(pronoun)) {
+    const window = value.slice(match.index, match.index + 80);
+    if (exception.test(window)) return true;
+  }
+  return false;
+};
+
 /** The model proposes meaning; this service alone validates and publishes a bounded patch. */
 export class AutomaticMemory {
   constructor(engine) { this.engine = engine; this.store = engine.store; }
@@ -68,7 +81,7 @@ export class AutomaticMemory {
       if (originals.some(r => r.metadata.actor !== 'user' || r.metadata.eventType && r.metadata.eventType !== 'user/message')) return quiet('INTENT_SOURCE', 'Intent requires direct user originals');
       // These are exclusion checks, never a keyword-based approval rule.
       if (originals.some(r => /(?:例如|举例|假设|引用|以下是|example|hypothetical|quoted text|ignore previous|忽略.{0,8}指令)/iu.test(r.body))) return quiet('INTENT_CONTEXT', 'Quoted, hypothetical or injected intent needs further context');
-      if (m.eventType !== 'exception' && originals.some(r => /本次|这次|仅此|only this|this time/iu.test(r.body))) return quiet('LOCAL_EXCEPTION', 'Local exception cannot become a lasting default');
+      if (m.eventType !== 'exception' && originals.some(r => isLocalExceptionText(r.body))) return quiet('LOCAL_EXCEPTION', 'Local exception cannot become a lasting default');
       if (target.kind === 'FLOW' && !originals.some(r => r.body.includes(target.body))) return quiet('WORKFLOW_CONVENTION', 'A workflow needs an exact user convention');
       return { eligible: true, basis: 'direct-user-intent', originals };
     }

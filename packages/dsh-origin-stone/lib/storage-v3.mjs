@@ -12,6 +12,13 @@ export class HistoryContent {
     this.db = db;
     this.active = db.prepare('SELECT value FROM vault_meta WHERE key=?').get(marker)?.value === '1';
     this.current = db.prepare("SELECT value FROM vault_meta WHERE key='schema'").get()?.value === '3';
+    db.function('stone_unpacked_body', { directOnly: true }, (id, data) => this.readRecord({ id, data }).body);
+  }
+
+  literalBodyMatchSql() {
+    return this.current
+      ? "instr(CASE WHEN body = '' THEN stone_unpacked_body(id, data) ELSE body END, ?) > 0"
+      : 'instr(body, ?) > 0';
   }
 
   readRecord(row) {

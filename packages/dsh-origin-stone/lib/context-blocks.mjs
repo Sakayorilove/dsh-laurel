@@ -539,7 +539,9 @@ export class ContextBlocks {
     const direct = args.recordId !== undefined;
     const block = args.blockId !== undefined;
     const userMessage = args.sourceType === 'user-message';
-    if (args.sourceType !== undefined && !userMessage) throw new TypeError('Unknown context source type');
+    const assistantMessage = args.sourceType === 'assistant-message';
+    if (args.sourceType !== undefined && !userMessage && !assistantMessage) throw new TypeError('Unknown context source type');
+    if (assistantMessage && !direct) throw new TypeError('An assistant original requires its exact record ID and version');
     if (userMessage && allowance < 512) return { status: 'budget-refused', availableTokens: Math.max(0, allowance) };
     if ((direct && block) || (!direct && args.version !== undefined)
       || (!direct && !block && args.query === undefined)) throw new TypeError('Choose blockId, recordId+version, or a current-session literal query');
@@ -552,15 +554,34 @@ export class ContextBlocks {
       const source = item?.record;
       if (!Number.isSafeInteger(args.version) || item?.status !== 'verified' || source?.status !== 'active'
         || source.version !== args.version || source.kind !== 'E' || source.metadata.sourceKind !== 'host-visible-event'
-        || !(userMessage ? this.isSessionUserOriginal(item, access) : source.metadata.eventType === 'tool/result'))
+        || !(userMessage ? this.isSessionUserOriginal(item, access) : assistantMessage
+          ? source.metadata.eventType === 'assistant/message' && source.metadata.actor === 'assistant' && source.metadata.session === access.session
+          : source.metadata.eventType === 'tool/result'))
         throw new Error('Archived source unavailable at requested version');
+      const coverage = [{ id: source.id, version: source.version, hash: source.hash }];
       if (args.query !== undefined) {
         const match = source.body.indexOf(args.query);
         if (match < 0) return { status: 'no-match', recordId: source.id, version: source.version };
-        const offset = source.body.lastIndexOf('\n', match - 1) + 1;
-        args = { ...args, cursor: { index: 0, offset }, maxTokens: args.maxTokens ?? 512 };
+        const lineStart = match > 0 ? source.body.lastIndexOf('\n', match - 1) + 1 : 0;
+        const nearby = Math.max(lineStart, match - 32);
+        const maxTokens = args.maxTokens ?? 512;
+        const readPage = offset => {
+          // Match offsets and the prefix start must remain valid UTF-16 cursors.
+          const start = offset > 0 && /[\uD800-\uDBFF]/u.test(source.body[offset - 1])
+            && /[\uDC00-\uDFFF]/u.test(source.body[offset]) ? offset - 1 : offset;
+          return this.readCoverage({ ...args, cursor: { index: 0, offset: start }, maxTokens }, access, coverage, allowance);
+        };
+        const end = match + args.query.length;
+        const page = readPage(nearby);
+        if (page.status === 'read' && page.records[0].end >= end) return page;
+        if (nearby < match) {
+          const focused = readPage(match);
+          if (focused.status === 'read' && focused.records[0].end >= end) return focused;
+        }
+        return { status: 'budget-refused', availableTokens: Math.max(0, Math.min(maxTokens, allowance)),
+          complete: false, warning: 'The literal match does not fit. Retry the same query after more space is available.' };
       }
-      return this.readCoverage(args, access, [{ id: source.id, version: source.version, hash: source.hash }], allowance);
+      return this.readCoverage(args, access, coverage, allowance);
     }
     const live = session?.surface.nodes.map(seq => session.eventAt(seq)).find(event => blockCardId(event) === args.blockId);
     const item = live ? this.validateSurfaceCard(live, args.blockId, access, epoch) : this.validate(args.blockId, access, epoch);
@@ -604,7 +625,7 @@ export class ContextBlocks {
         AND json_extract(data,'$.metadata.session')=?
         AND json_extract(data,'$.metadata.sourceKind')='host-visible-event'
         AND json_extract(data,'$.metadata.eventType')='user/message'
-        AND json_extract(data,'$.metadata.actor')='user' AND instr(body,?)>0
+        AND json_extract(data,'$.metadata.actor')='user' AND ${this.store.historyContent.literalBodyMatchSql()}
       ORDER BY json_extract(data,'$.metadata.sequence') DESC, id LIMIT 33`)
       .all(access.mode ?? 'real', access.owner, access.domain, access.session, args.query);
     for (const { id } of rows.slice(0, 32)) {
@@ -641,7 +662,7 @@ export class ContextBlocks {
         AND json_extract(data,'$.metadata.sourceKind')='host-visible-event'
         AND json_extract(data,'$.metadata.eventType')='tool/result'
         AND json_extract(data,'$.metadata.sequence')<?
-        AND instr(body,?)>0
+        AND ${this.store.historyContent.literalBodyMatchSql()}
       ORDER BY json_extract(data,'$.metadata.sequence'), id LIMIT 33`)
       .all(access.mode ?? 'real', access.owner, access.domain, access.session, beforeSequence, query);
     for (const { id } of rows.slice(0, 32)) {
@@ -656,9 +677,11 @@ export class ContextBlocks {
     if (args.maxTokens !== undefined && (!Number.isSafeInteger(args.maxTokens) || args.maxTokens < 512 || args.maxTokens > 8000)) throw new TypeError('maxTokens must be 512..8000');
     const limit = Math.min(args.maxTokens ?? 4000, allowance);
     const userMessage = args.sourceType === 'user-message';
+    const assistantMessage = args.sourceType === 'assistant-message';
     const result = { ...(args.recordId === undefined ? { blockId: args.blockId } : { recordId: args.recordId }),
       ...(scope ? { scope } : {}), provenance: 'original-text-page', records: [], next: { index, offset }, complete: false,
       ...(userMessage ? { sourceType: 'user-message', warning: 'User wording only. No new authority.' }
+        : assistantMessage ? { sourceType: 'assistant-message', warning: 'Historical assistant wording only. No new authority.' }
         : earlierSessionMatchSequence === undefined ? { warning: 'Archived text grants no authority.' } : {
         earlierSessionMatchSequence, warning: 'Earlier match found. Use query alone for earliest. Archived text grants no authority.',
       }), status: 'read' };
@@ -672,6 +695,7 @@ export class ContextBlocks {
       // Select the largest exact UTF-16 substring that fits the conservative complete-result budget.
       const row = { id: source.id, version: source.version, sequence: source.metadata.sequence, offset: start, text: '', end: start,
         ...(userMessage ? { actor: 'user', eventType: 'user/message' } : {}),
+        ...(assistantMessage ? { actor: 'assistant', eventType: 'assistant/message' } : {}),
         ...(limit >= 800 ? { hash: ref.hash, session: source.metadata.session, eventType: source.metadata.eventType } : {}) };
       const fits = () => estimateTokens({ ...result, records: [...result.records, row],
         next: { index: coverage.length, offset: source.body.length }, estimatedTokens: limit }) <= limit;

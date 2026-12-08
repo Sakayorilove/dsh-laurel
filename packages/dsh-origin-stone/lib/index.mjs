@@ -127,6 +127,7 @@ export function apply(ctx, input) {
         if (normalized?.omitted) {
           const access = engine.resolveAccess(accessFor(session, identity)), settings = engine.settings({}, access)
           if (!settings.paused && settings.captureEnabled) {
+            engine.archive.assertWriteCapacity()
             engine.archive.observe(normalized, access)
             failure('capture-oversize', new Error(`event ${normalized.id} has ${normalized.originalBytes} bytes; plugin archive is incomplete; host log availability must be checked`), session)
           }
@@ -241,7 +242,7 @@ export function apply(ctx, input) {
       let view = {}
       let recallStatus = recallEnabled ? held ? 'budget-held' : 'empty' : null
       if (recallEnabled && !held) {
-        const capacity = await runtime.budget(agent, decision.messages, payload.signal)
+        const capacity = await runtime.budget(agent, decision.messages, payload.signal, undefined, { forRecall: true })
         if (disposed) return decision
         if (queries.get(access.session) !== capturedAtStepStart || agent.session.surface.replaceGeneration !== generation) {
           recordRecall('stale')
@@ -252,7 +253,8 @@ export function apply(ctx, input) {
         const recallReserve = adaptive ? Math.min(capacity.output, config.outputReserve) : capacity.output
         const recallWindow = adaptive ? Math.max(0, Math.min(policy.contextWorkingLimitTokens,
           (capacity.physicalWindow ?? Infinity) - capacity.output + recallReserve)) : capacity.window
-        const budget = { inputTokens: capacity.inputTokens, estimator: capacity.estimator, completeInputKnown: capacity.completeInputKnown }
+        const { inputTokens, estimator, completeInputKnown } = capacity.recallMeasurement ?? capacity
+        const budget = { inputTokens, estimator, completeInputKnown }
         const input = prepareRecallInput(messages, budget)
         if (!input) {
           recallStatus = 'budget-held'
@@ -295,6 +297,8 @@ export function apply(ctx, input) {
             recallStatus = 'budget-held'
             recallBudgetHolds.set(agent.session, Date.now() + RECALL_HOLD_MILLIS)
             failure('recall-slow', new Error(`Automatic recall exceeded ${automaticRecall.deadline}ms; held for ${RECALL_HOLD_MILLIS}ms`), agent, true)
+          } else if (result.state === 'budget-held') {
+            recallStatus = 'budget-held'
           } else if (result.state === 'error') {
             recallStatus = 'failed'
             failure('recall-worker', new Error(result.error), agent, true)
@@ -321,8 +325,18 @@ export function apply(ctx, input) {
         ? { ...previous, digest: null, noticeId: undefined } : previous
       const delivery = reconcileRecall(engine, access, prior, view)
       payload.signal.throwIfAborted()
-      const text = delivery.text
-      const noticeId = text.trim() ? `origin-stone-${randomUUID()}` : undefined
+      // Reuse an identical, still-authorized notice on the effective surface. A new
+      // invalidation or source version still requires its own delivery.
+      const reusable = delivery.recallSources.length && delivery.text === view.text
+        ? messages.findLast(message => message.id && message.role === 'user'
+          && message.source?.kind === PACKAGE && message.source.form === 'notice'
+          && message.source.summary === RECALL_NOTICE_SUMMARY
+          && isDeepStrictEqual(message.source.recallSources, delivery.recallSources)
+          && message.content?.length === 1 && message.content[0].type === 'text'
+          && message.content[0].text === delivery.text)
+        : undefined
+      const text = reusable ? '' : delivery.text
+      const noticeId = reusable?.id ?? (text.trim() ? `origin-stone-${randomUUID()}` : undefined)
       delivered.set(access.session, { ...delivery.state, generation,
         noticeId: delivery.state.digest !== prior?.digest ? noticeId : prior?.noticeId })
       if (!text.trim()) {

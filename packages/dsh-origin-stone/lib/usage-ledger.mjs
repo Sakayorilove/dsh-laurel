@@ -20,7 +20,7 @@ function auxiliaryDiagnostics(input) {
     reasoningEffort: ['off', 'minimal', 'low', 'high', 'max', 'other', 'adapter-default'],
     format: ['prompt-json', 'tool-json'], finishKind: ['missing', 'stop', 'max-tokens', 'tool-calls', 'error', 'aborted', 'other'],
     failureCode: ['output-limit', 'output-bytes-limit', 'incomplete', 'empty-text', 'invalid-json', 'invalid-object', 'transport-error', 'cancelled', 'timeout'],
-    abortSource: ['runtime-disposed', 'request-timeout', 'context-deadline', 'provider-timeout', 'ownership-changed', 'caller', 'transport'],
+    abortSource: ['runtime-disposed', 'auxiliary-disabled', 'request-timeout', 'context-deadline', 'provider-timeout', 'ownership-changed', 'caller', 'transport'],
     cachedPreparation: ['no-snapshot', 'expired', 'surface-changed', 'settings-changed', 'route-changed',
       'source-not-in-snapshot', 'host-prefix-changed', 'reused-prefix', 'over-budget', 'snapshot-stale', 'preparation-error'],
     validationStage: ['stream', 'json', 'schema', 'completed'], validationIssue: summaryIssues
@@ -136,6 +136,16 @@ export class UsageLedger {
     return row;
   }
 
+  lastSuccessfulMainAttempt(access) {
+    if (this.closed) return null;
+    this.store._assert(access);
+    return this.store.db.prepare(`SELECT id FROM usage_requests
+      WHERE owner=? AND domain=? AND mode=? AND session=?
+      AND json_extract(data,'$.scope.project') IS ? AND json_extract(data,'$.scope.workspace') IS ?
+      AND json_extract(data,'$.transport.outcome')='succeeded' ORDER BY rowid DESC LIMIT 1`)
+      .get(access.owner, access.domain, access.mode ?? 'real', access.session, access.project ?? null, access.workspace ?? null)?.id ?? null;
+  }
+
   _record(input, access, onRecorded = () => {}) {
     if (this.closed) return { recorded: false, id: null };
     this.store._assert(access);
@@ -150,6 +160,8 @@ export class UsageLedger {
       ...(label(access.task) ? { task: access.task } : {}), attemptId: label(input.attemptId) ?? input.key, kind: input.kind, purpose: label(input.purpose) ?? (input.kind === 'main' ? 'main' : 'unknown'),
       provider: label(input.provider), model: label(input.model), outcome: input.outcome,
       usage: checked.usage, usageStatus: checked.status, providerUsage: checked.reason ? inspectUsage(input.usage).status : checked.status,
+      ...(input.purpose === 'origin-stone-summary' && typeof input.preparationId === 'string' && /^[a-f0-9]{64}$/u.test(input.preparationId)
+        ? { preparationId: input.preparationId } : {}),
       ...(checked.reason ? { usageStatusReason: checked.reason } : {}),
       ...(observationMetadata(input.observation) ? { observation: observationMetadata(input.observation) } : {}),
       ...(diagnostics ? { diagnostics } : {}),
@@ -162,7 +174,9 @@ export class UsageLedger {
         const before = JSON.parse(previous.data);
         if (JSON.stringify(before.scope) !== JSON.stringify(scope) || before.purpose !== row.purpose || before.provider !== row.provider || before.model !== row.model) throw new StoneError('ACCESS_DENIED', 'An accounting identity cannot be moved to another scope or route.');
         if (before.outcome !== 'pending' || input.outcome === 'pending') return { recorded: false, id };
-        this.store.db.prepare('UPDATE usage_ledger SET data=? WHERE id=?').run(JSON.stringify({ ...row, task: before.task ?? null, attemptId: before.attemptId ?? row.attemptId, at: before.at, priceSnapshot: before.priceSnapshot ?? null }), id);
+        const settled = { ...row, task: before.task ?? null, attemptId: before.attemptId ?? row.attemptId, at: before.at, priceSnapshot: before.priceSnapshot ?? null };
+        if (before.preparationId) settled.preparationId = before.preparationId;
+        this.store.db.prepare('UPDATE usage_ledger SET data=? WHERE id=?').run(JSON.stringify(settled), id);
       } else this.store.db.prepare('INSERT INTO usage_ledger(id,owner,domain,mode,data) VALUES (?,?,?,?,?)').run(id, row.owner, row.domain, row.mode, JSON.stringify(row));
       this.onWrite?.();
       onRecorded();
@@ -211,8 +225,9 @@ export class UsageLedger {
     const diagnostics = observed.diagnostics();
     diagnostics.visibleTextBytes = Math.max(diagnostics.visibleTextBytes, pending?.transport?.diagnostics?.visibleTextBytes ?? 0);
     diagnostics.reasoningObserved ||= pending?.transport?.diagnostics?.reasoningObserved === true;
+    const time = counter(pending?.at) ? pending.at : event.time;
     const recorded = this._record({ key: hash({session:session.id,seq:event.seq}), kind: 'main', purpose: 'main', eventSeq: event.seq,
-      time: event.time, priceAt, ...(pending ? { attemptId: pending.id, priceSnapshot: pending.priceSnapshot, observation: pending.observation, ...requestTiming(pending.transport) } : {}),
+      time, priceAt, ...(pending ? { attemptId: pending.id, priceSnapshot: pending.priceSnapshot, observation: pending.observation, ...requestTiming(pending.transport) } : {}),
       usage: usage ?? pending?.transport?.usage, diagnostics, provider: route?.provider, model: route?.model,
       outcome: event.type === 'assistant/attempt' ? terminal === 'aborted' ? 'cancelled' : 'failed' : event.data?.interrupted ? 'interrupted' : 'succeeded' }, pending ? { ...access, task: pending.task ?? undefined } : access,
       () => { if (pending) this.store.db.prepare('UPDATE usage_requests SET data=? WHERE id=?').run(JSON.stringify({ ...pending, settledEventSeq: event.seq }), pending.id); });
@@ -243,9 +258,9 @@ export class UsageLedger {
     return true;
   }
 
-  recordAuxiliary({ id, purpose, provider, model, usage, outcome = 'succeeded', elapsedMs, diagnostics, observation }, access) {
+  recordAuxiliary({ id, purpose, provider, model, usage, outcome = 'succeeded', elapsedMs, diagnostics, observation, preparationId }, access) {
     if (!label(id)) throw new StoneError('INVALID_INPUT', 'Auxiliary accounting needs a stable request UUID.');
-    return this._record({ key: id, kind: 'auxiliary', purpose, provider, model, usage, outcome, elapsedMs, diagnostics, observation }, access);
+    return this._record({ key: id, kind: 'auxiliary', purpose, provider, model, usage, outcome, elapsedMs, diagnostics, observation, preparationId }, access);
   }
 
   rows(access, { aggregate = false, scope = 'all', period = 'all', task, now = Date.now() } = {}) {
@@ -260,9 +275,10 @@ export class UsageLedger {
       args.push(access.project, access.workspace);
     }
     if (task !== undefined && task !== 'all') { clauses.push("json_extract(data,'$.task') IS ?"); args.push(task ?? null); }
-    if (period !== 'all') {
-      const since = period === 'today' ? Date.parse(new Date(now).toISOString().slice(0, 10))
+    const since = period === 'all' ? null
+      : period === 'today' ? Date.parse(new Date(now).toISOString().slice(0, 10))
         : now - (period === '7d' ? 7 : 30) * 86400000;
+    if (since !== null) {
       clauses.push("json_extract(data,'$.at')>=?", "json_extract(data,'$.at')<=?");
       args.push(new Date(since).toISOString(), new Date(now).toISOString());
     }
@@ -279,6 +295,11 @@ export class UsageLedger {
       pendingArgs.push(access.project, access.workspace);
     }
     if (task !== undefined && task !== 'all') { pending.push("json_extract(data,'$.task') IS ?"); pendingArgs.push(task ?? null); }
+    if (since !== null) {
+      // Pending requests store epoch milliseconds; settled ledger rows store ISO timestamps.
+      pending.push("json_extract(data,'$.at')>=?", "json_extract(data,'$.at')<=?");
+      pendingArgs.push(since, new Date(now).getTime());
+    }
     for (const stored of this.store.db.prepare(`SELECT data FROM usage_requests WHERE ${pending.join(' AND ')}`).all(...pendingArgs)) {
       const row = JSON.parse(stored.data);
       rows.push({ id: `request-${row.id}`, owner: access.owner, domain: access.domain, mode: access.mode ?? 'real',
@@ -313,7 +334,7 @@ export class UsageLedger {
       return { ...summarize(rows), byKind: Object.fromEntries(['main', 'auxiliary'].map(kind => [kind, summarize(rows.filter(row => row.kind === kind))])),
         byRoute: [...groups.values()].map(values => ({ provider: values[0].provider, model: values[0].model, ...summarize(values) })),
         auxiliaryDiagnostics: rows.filter(row => row.kind === 'auxiliary' && row.diagnostics).sort((a, b) => a.at.localeCompare(b.at)).slice(-20)
-          .map(({ id, purpose, outcome, at, diagnostics }) => ({ id, purpose, outcome, at, diagnostics })),
+          .map(({ id, purpose, outcome, at, diagnostics, preparationId }) => ({ id, purpose, outcome, at, diagnostics, ...(preparationId ? { preparationId } : {}) })),
         cache: this.cacheReport(access),
         billingHistoryOnly: true, suppliesSupport: false, monetaryCost: null,
         boundary: 'Persisted provider-reported observations for the authorized scope, including failures. Missing usage is unknown. Original text can be corrected or erased without turning billing history into current factual support. Provider-internal hidden retries and money prices are not inferred.' };

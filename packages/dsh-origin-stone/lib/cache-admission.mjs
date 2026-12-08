@@ -5,7 +5,7 @@ const CACHE_SAMPLE_TTL_MS = 120000;
 
 /** One upcoming request earns savings. Future tool steps and auxiliary cache hits earn no credit. */
 export function maintenancePayback({ before, saved, currentRate, projectedRate, price, auxiliaryPrice,
-  summaryInput, summaryOutput, readbackInput }) {
+  summaryInput, summaryOutput, readbackInput, cold = false }) {
   const rates = [currentRate, projectedRate];
   const prices = [price, auxiliaryPrice];
   if (![before, saved, summaryInput, summaryOutput, readbackInput].every(count) || saved > before
@@ -15,7 +15,9 @@ export function maintenancePayback({ before, saved, currentRate, projectedRate, 
     return { allowed: false, reason: 'summary-payback-unverified' };
   const main = Math.max(price.input, price.cacheWrite);
   const lostHits = Math.max(0, Math.ceil(before * currentRate - (before - saved) * projectedRate));
-  const savings = saved * Math.min(price.input, price.cacheRead, price.cacheWrite) * price.fxCny;
+  const avoidedInputPrice = cold ? Math.min(price.input, price.cacheWrite)
+    : Math.min(price.input, price.cacheRead, price.cacheWrite);
+  const savings = saved * avoidedInputPrice * price.fxCny;
   const coldAndReadback = (lostHits * Math.max(0, main - price.cacheRead) + readbackInput * main) * price.fxCny;
   const summary = (summaryInput * Math.max(auxiliaryPrice.input, auxiliaryPrice.cacheWrite)
     + summaryOutput * auxiliaryPrice.output) * auxiliaryPrice.fxCny;
@@ -37,11 +39,15 @@ export class CacheMaintenanceSignal {
     if (state?.route !== route || this.now() - state.at > CACHE_SAMPLE_TTL_MS) return null;
     return state.prefix && this.now() - state.prefix.at > CACHE_SAMPLE_TTL_MS ? { ...state, prefix: null } : state;
   }
-  observe(key, route, sample) {
+  invalidateChangedEnvelope(key, route, envelope) {
+    const state = this.sessions.get(key);
+    if (state?.route === route && state.envelope !== undefined && state.envelope !== envelope) this.sessions.delete(key);
+  }
+  observe(key, route, sample, envelope) {
     const prior = this.get(key, route);
     if (!sample?.input) {
       if (!prior) this.sessions.delete(key);
-      else this.sessions.set(key, { ...prior, low: 0, high: 0 });
+      else this.sessions.set(key, { ...prior, low: 0, high: 0, partialPrefix: null });
       return;
     }
     const rate = sample.read / sample.input;
@@ -52,7 +58,8 @@ export class CacheMaintenanceSignal {
     this.sessions.delete(key);
     const at = this.now();
     const prefix = sample.prefix ? { ...sample.prefix, at, rate } : prior?.prefix;
-    this.sessions.set(key, { route, at, rate, low, high, held, prefix });
+    const partialPrefix = sample.partialPrefix ? { ...sample.partialPrefix, rate } : null;
+    this.sessions.set(key, { route, at, rate, low, high, held, prefix, partialPrefix, envelope: envelope ?? prior?.envelope });
     if (this.sessions.size > 128) this.sessions.delete(this.sessions.keys().next().value);
   }
 }

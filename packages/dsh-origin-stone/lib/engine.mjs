@@ -34,7 +34,7 @@ import { Curation } from './curation.mjs';
 import { CurationBatch } from './curation-batch.mjs';
 import { FingerprintIndex } from './fingerprint-index.mjs';
 import { isRuleValidationEvidence } from './provenance.mjs';
-import { AutomaticMemory, isMaintenanceControl } from './automatic-memory.mjs';
+import { AutomaticMemory, isMaintenanceControl, isLocalExceptionText } from './automatic-memory.mjs';
 import { MemoryScheduler } from './memory-scheduler.mjs';
 import { KnowledgeOrganization } from './knowledge-organization.mjs';
 import { FUNCTIONAL_KEYS, functionalDefaults, patchFunctionalSettings, functionalSchema } from './functional-settings.mjs';
@@ -79,7 +79,7 @@ export class StoneEngine {
     this.deploymentSettings = { ...this.config };
     this.store = new StoneStore(options);
     this.projects = this.store.projects;
-    this.archive = new ArchiveCoverage(this.store);
+    this.archive = new ArchiveCoverage(this.store, options);
     this.privacy = new PrivacyVault({ root: this.store.root, koffiDir: options.koffiDir ?? null });
     this.usageLedger = new UsageLedger(this.store);
     this.contextAccounting = new ContextAccounting(this.store, this.usageLedger);
@@ -162,7 +162,7 @@ export class StoneEngine {
       const latest = sourceRecords[0];
       assertMemoryCandidate(input, access, sourceRecords);
       const exception = input.metadata?.eventType === 'exception' || (result.events ?? []).some(event => event.type === 'exception' && event.sourceIds?.some(id => input.sources.some(ref => ref.id === id)))
-        || sourceRecords.some(record => /本次|这次|仅此|only this|this time/iu.test(record.body));
+        || sourceRecords.some(record => isLocalExceptionText(record.body));
       if (exception && sourceRecords.some(record => record.metadata.session !== access.session)) return null;
       const local = exception ? { level: access.task ? 'task' : 'session', project: access.project, workspace: access.workspace,
         ...(access.task ? { task: access.task } : { session: access.session }) } : undefined;
@@ -221,9 +221,18 @@ export class StoneEngine {
     const configured = Object.fromEntries([...new Set([...Object.keys(defaultSettings), ...FUNCTIONAL_KEYS])].map(key => [key, this.deploymentSettings[key]]));
     const trusted = existing?.record.status === 'active' && existing.status === 'verified' && existing.record.metadata?.view === 'settings';
     const values = { ...configured, ...(trusted ? existing.record.metadata.values : existing ? { paused: true, captureEnabled: false, recallEnabled: false } : {}) };
-    if (!args.operation || args.operation === 'get') return values;
+    const auxiliaryCallsLocked = this.deploymentSettings.auxiliaryCallsEnabled === false;
+    const effective = preferences => ({
+      ...preferences,
+      auxiliaryCallsLocked,
+      auxiliaryCallsEnabled: !auxiliaryCallsLocked && preferences.auxiliaryCallsEnabled,
+    });
+    if (!args.operation || args.operation === 'get') return effective(values);
     if (args.operation !== 'update') throw new Error('Unknown settings operation');
     assertAdmin(access);
+    if (auxiliaryCallsLocked && args.auxiliaryCallsEnabled === true) {
+      throw new Error('辅助模型调用已由宿主配置关闭');
+    }
     const next = patchFunctionalSettings(values, args);
     if (args.contextEpoch !== undefined) throw new Error('contextEpoch is managed internally');
     if (args.contextMode !== undefined) {
@@ -251,13 +260,14 @@ export class StoneEngine {
       sources: [{ id: observation.id }], metadata: { view: 'settings', goal: 'Owner-controlled automatic memory behavior', steps: [],
         values: next, checkedBy: 'owner-management', checkedAt: new Date().toISOString() } };
     if (existing) this.store.revise(id, existing.record.version, data, access); else this.store.put({ ...data, id }, access);
-    this.applyFunctionalSettings(next);
+    const active = effective(next);
+    this.applyFunctionalSettings(active);
     this.captureProcessing.resume();
-    this.runtime?.functionalSettingsChanged?.(values, next, access);
+    this.runtime?.functionalSettingsChanged?.(effective(values), active, access);
     if (next.contextEpoch !== values.contextEpoch) this.runtime?.contextSettingsChanged?.(access);
     if (next.paused || !next.maintenanceEnabled) this.memory.interrupt(access);
     this.runtime?.learningSettingsChanged?.(values, next, access);
-    return next;
+    return active;
   }
 
   /**
@@ -299,6 +309,7 @@ export class StoneEngine {
       // one identical string, or every credential-bearing event would be archived
       // as changed content.
       if (historical && this.store._raw(this.captureId(event, access))) return { captured: false, reason: 'already-recorded' };
+      this.archive.assertWriteCapacity();
       const guarded = this.redactForCapture(event.text);
       const seen = guarded.text === event.text ? event : { ...event, text: guarded.text };
       const actor = event.actor ?? (event.type === 'user/message' ? 'user' : event.type.startsWith('tool/') ? 'tool' : 'assistant');
@@ -879,6 +890,11 @@ export class StoneEngine {
         const result = this.store.retention(args, access); if (!result.dryRun) this._sourceChanged(result.erasedIds, access, true); return result; },
       recover: () => { assertAdmin(access); return this.store.recover(access); },
       experiment: () => { assertAdmin(access);
+        if (trustedAgent && !this.settings({}, access).auxiliaryCallsEnabled) {
+          throw Object.assign(new Error('Origin Stone auxiliary model calls are disabled'), { code: 'AUXILIARY_DISABLED' });
+        }
+        const auxiliarySignal = trustedAgent ? this.runtime?.auxiliaryCallSignal?.() : undefined;
+        const signal = auxiliarySignal && args.signal ? AbortSignal.any([auxiliarySignal, args.signal]) : auxiliarySignal ?? args.signal;
         // A live run must bound money from an operator-declared price for the exact route. Without
         // one the shared budget cannot admit anything, so the projection stays fail-closed rather
         // than inventing a price from a reseller catalog.
@@ -890,7 +906,7 @@ export class StoneEngine {
           throw Object.assign(new Error('A paid experiment requires authorizationId so a re-run cannot mint a fresh allowance'),
             { code: 'MISSING_AUTHORIZATION_ID' });
         }
-        return this.learning.experiment(args, access, { signal: args.signal,
+        return this.learning.experiment(args, access, { signal,
           ...(trustedAgent ? { runtime: createLiveTrialRuntime(trustedAgent, price ? { price } : {}) } : {}) }); },
       evaluation: () => { assertAdmin(access); const result = this.learning.evaluation(args.operation, args, access);
         if (args.operation === 'revoke-observation') this._sourceChanged([args.id], access);

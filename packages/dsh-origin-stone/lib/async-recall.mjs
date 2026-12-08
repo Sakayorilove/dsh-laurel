@@ -1,7 +1,15 @@
 import { Worker } from 'node:worker_threads';
+import { deserialize, serialize } from 'node:v8';
 
 const MAX_COPY_BYTES = 512 * 1024;
 const MAX_COPY_NODES = 8192;
+
+export function serializeRecallTransfer(value) {
+  const bytes = serialize(value);
+  // Transfer an exact-length backing store. Buffer slices can otherwise
+  // retain and copy the serializer's unused reserved capacity.
+  return bytes.byteLength <= MAX_COPY_BYTES ? Uint8Array.from(bytes) : null;
+}
 
 /**
  * Keep the read-only connection only for a short grace period after a recall.
@@ -29,7 +37,7 @@ export function prepareRecallInput(messages, budget) {
   if (copyWeight(messages, remaining)) return { messages };
   if (!measured) return null;
   const bounded = [];
-  const tail = { nodes: MAX_COPY_NODES, bytes: MAX_COPY_BYTES };
+  const tail = { nodes: MAX_COPY_NODES - 1, bytes: MAX_COPY_BYTES - 2 };
   for (let i = messages.length - 1; i >= 0 && bounded.length < 256; i--) {
     const message = messages[i];
     if (!copyWeight(message, tail)) break;
@@ -63,6 +71,17 @@ export class AsyncRecall {
   run(request, access, budget, signal) {
     signal?.throwIfAborted();
     if (this.closed || this.job || this.retiring) return Promise.resolve({ state: 'busy' });
+    // Bound the actual message sent to the worker, including the query, scope,
+    // work-mode pins, and budget. The worker receives only this byte payload.
+    const envelope = { request, access, budget };
+    let payload;
+    try {
+      if (!copyWeight(envelope, { nodes: MAX_COPY_NODES * 2, bytes: MAX_COPY_BYTES * 2 })) {
+        return Promise.resolve({ state: 'budget-held' });
+      }
+      payload = serializeRecallTransfer(envelope);
+      if (!payload) return Promise.resolve({ state: 'budget-held' });
+    } catch (error) { return Promise.resolve({ state: 'error', error: error.message }); }
     try { if (!this.worker) this.start(); }
     catch (error) { return Promise.resolve({ state: 'error', error: error.message }); }
     this.clearIdle();
@@ -86,7 +105,7 @@ export class AsyncRecall {
       const timer = setTimeout(() => this.stop({ state: 'timeout' }), this.deadline);
       this.job = { settle };
       signal?.addEventListener('abort', onAbort, { once: true });
-      try { worker.postMessage({ request, access, budget }); }
+      try { worker.postMessage(payload, [payload.buffer]); }
       catch (error) { settle({ state: 'error', error: error.message }); }
     });
   }
@@ -96,8 +115,12 @@ export class AsyncRecall {
       resourceLimits: { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 16 } });
     this.worker = worker;
     this.termination = new Promise(resolve => worker.once('exit', resolve));
-    worker.on('message', ({ pack, error }) => {
-      if (this.worker === worker) this.job?.settle(error ? { state: 'error', error } : { state: 'done', pack });
+    worker.on('message', payload => {
+      if (this.worker !== worker) return;
+      try {
+        const { pack, error, held } = deserialize(payload);
+        this.job?.settle(held ? { state: 'budget-held' } : error ? { state: 'error', error } : { state: 'done', pack });
+      } catch (error) { this.job?.settle({ state: 'error', error: error.message }); }
     });
     worker.on('error', error => {
       if (this.worker === worker) this.stop({ state: 'error', error: error.message });

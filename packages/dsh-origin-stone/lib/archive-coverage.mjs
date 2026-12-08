@@ -1,12 +1,53 @@
 import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, statfsSync } from 'node:fs';
+import { join } from 'node:path';
+import { StoneError } from './policy.mjs';
+
 const hash = value => createHash('sha256').update(value).digest('hex');
 const clone = value => structuredClone(value);
 const axes = ['owner','domain','mode','project','workspace','session'];
+const vaultFile = /^(?:stone\.sqlite(?:\.bak-scope-columns-v1)?|pre-schema-2-[0-9a-f-]{36}\.sqlite|\.(?:pre-schema-2|scope-columns-backup)-[0-9a-f-]{36}\.partial)(?:-wal|-shm|-journal)?$/u;
+const MAX_INLINE_WAL_BYTES = 4 * 1024 * 1024;
 /** Numeric, scoped archive coverage. Content remains in the existing versioned evidence store. */
 export class ArchiveCoverage {
-  constructor(store) {
+  constructor(store, { archiveHighWaterBytes = 0, archiveMinFreeBytes = 0 } = {}) {
     this.store = store;
+    this.highWaterBytes = archiveHighWaterBytes;
+    this.minFreeBytes = archiveMinFreeBytes;
     store.db.exec('CREATE TABLE IF NOT EXISTS archive_coverage(source_key TEXT PRIMARY KEY, data TEXT NOT NULL)');
+  }
+  assertWriteCapacity() {
+    const { root } = this.store;
+    if (this.minFreeBytes > 0) {
+      const volume = statfsSync(root, { bigint: true });
+      if (volume.bavail * volume.bsize < BigInt(this.minFreeBytes)) {
+        throw new StoneError('ARCHIVE_LOW_DISK', '源石归档已暂停：磁盘可用空间低于配置的预留。既有原文仍可回读。');
+      }
+    }
+    if (this.highWaterBytes <= 0) return;
+    const { usedBytes, walBytes } = this._storageBytes();
+    if (usedBytes < this.highWaterBytes) return;
+    // A checkpoint may move WAL pages into the database. Recheck actual occupancy
+    // before admitting a new write, even when the checkpoint completes.
+    if (!this.store.inTransaction && walBytes > 0 && walBytes <= MAX_INLINE_WAL_BYTES &&
+        usedBytes - walBytes < this.highWaterBytes) {
+      const { busy } = this.store.checkpoint('TRUNCATE', { wait: false });
+      if (busy === 0 && this._storageBytes().usedBytes < this.highWaterBytes) return;
+    }
+    throw new StoneError('ARCHIVE_HIGH_WATER', '源石归档已暂停：数据库、日志和自动备份达到配置的高水位。既有原文仍可回读。');
+  }
+  _storageBytes() {
+    const { root } = this.store;
+    let usedBytes = 0;
+    let walBytes = 0;
+    for (const name of readdirSync(root)) {
+      if (!vaultFile.test(name)) continue;
+      const file = lstatSync(join(root, name), { throwIfNoEntry: false });
+      if (!file?.isFile()) continue;
+      usedBytes += file.size;
+      if (name === 'stone.sqlite-wal') walBytes = file.size;
+    }
+    return { usedBytes, walBytes };
   }
   key(event, access) { return hash(JSON.stringify([access.owner,access.domain,access.mode ?? 'real',access.session,event.id,event.seq])); }
   observe(event, access, record = null, chunkBytes = 524288) {

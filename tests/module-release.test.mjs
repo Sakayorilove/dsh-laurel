@@ -37,7 +37,7 @@ test('publication promotion checks remote bytes before returning a new verified 
 
 test('only the selected Origin Stone preview becomes available after publication',async t=>{
  const {root}=source(t),out=join(root,'release')
- const version='0.7.0-alpha.19-curation.10'
+ const version='0.7.0-r.32'
  for(const id of ['origin-stone','prompt-forge']){
    const row=seedCatalog().modules.find(module=>module.id===id),file=join(root,'packages',row.dir,'package.json')
    const meta=JSON.parse(readFileSync(file));meta.version=version;writeFileSync(file,JSON.stringify(meta))

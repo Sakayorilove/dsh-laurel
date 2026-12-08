@@ -4,10 +4,25 @@ export const resultToolName = 'origin_stone_result';
 const summaryFields = ['goals', 'decisions', 'validations', 'corrections', 'open'];
 const summaryTextTarget = 96;
 const summaryTextLimit = 160;
+const measuredQuantity = /(?<![A-Za-z0-9_.])([+\-−]?\d+(?:[.,]\d+)*)\s*(%|‰|°[CF]|[KMGT]i?B|[kMGT]bps|[kMG]?Hz|[hkmMG]?Pa|ms|μs|ns|s|min|kg|mg|μg|mm|cm|km|μm|mL|mA|V|W|毫秒|微秒|纳秒|分钟|秒|[千兆吉]?帕|千克|毫克|微克|毫米|厘米|千米|微米|毫升)(?![A-Za-z])/gu;
 // Finite diagnostics only: never persist model text, source IDs or property names.
 export const summaryIssues = ['container-shape', 'entry-count', 'entry-shape', 'field', 'text-empty', 'text-length',
-  'source-shape', 'source-count', 'source-duplicate', 'source-unknown', 'state', 'extra-field', 'legacy-field'];
+  'source-shape', 'source-count', 'source-duplicate', 'source-unknown', 'state', 'extra-field', 'legacy-field', 'unsupported-quantity'];
 const invalidSummary = issue => { throw Object.assign(new Error(`Invalid summary: ${issue}`), { summaryIssue: issue }); };
+const quantities = text => Array.from(text.normalize('NFKC').matchAll(measuredQuantity),
+  ([, number, unit]) => number.replace('−', '-') + unit);
+
+/** An observed measurement must preserve a cited value and unit. This is a
+ * literal admission check; it cannot establish the meaning of other claims. */
+export function assertSummaryQuantities(entry, records) {
+  if (entry.state !== 'observed') return;
+  const claimed = quantities(entry.text);
+  if (!claimed.length) return;
+  const available = new Set(records.filter(record => entry.sourceIds.includes(record.id) && typeof record.body === 'string')
+    .flatMap(record => quantities(record.body)));
+  if (claimed.some(quantity => !available.has(quantity))) invalidSummary('unsupported-quantity');
+}
+
 export function summaryFeedback(issue) {
   return ({
     'container-shape': 'Return only the entries array in one object; do not mix compact and five-array formats.',
@@ -23,6 +38,7 @@ export function summaryFeedback(issue) {
     state: 'state must be exactly observed, inference or unknown. It is not a success verdict.',
     'extra-field': 'Omit every property except field, text, sourceIds and state.',
     'legacy-field': 'Use the requested compact entries container instead of an incomplete five-array format.',
+    'unsupported-quantity': 'Copy each observed value and unit from the cited original, or omit the unsupported measurement.',
   })[issue];
 }
 export function summaryOutputContract(input, maxTokens) {
@@ -55,6 +71,7 @@ export function expandSummaryResult(value, input, maxTokens) {
     if (entry.sourceIds.some(id => !ids.has(id))) invalidSummary('source-unknown');
     if (!['observed', 'inference', 'unknown'].includes(entry.state)) invalidSummary('state');
     if (compact && Object.keys(entry).some(key => !['field', 'text', 'sourceIds', 'state'].includes(key))) invalidSummary('extra-field');
+    assertSummaryQuantities(entry, input.records ?? []);
   };
   if (!Object.hasOwn(value, 'entries')) {
     // Non-summary collector probes have no records contract. Actual summaries

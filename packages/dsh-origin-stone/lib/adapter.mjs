@@ -166,7 +166,8 @@ const operationArguments = {
   read: { properties: { id: string, version: integer, subject: string }, required: ['id'] },
   context_status: { properties: {} },
   context_request: { properties: { candidateId: string, reason: string, protectSeqs: { type: 'array', items: integer }, keepRefs: { type: 'array', items: string, maxItems: 4 } }, required: ['candidateId', 'reason'] },
-  context_read: { properties: { blockId: string, recordId: string, version: integer, query: string, cursor: { type: 'object', properties: { index: integer, offset: integer }, required: ['index', 'offset'], additionalProperties: false }, maxTokens: integer } },
+  context_read: { properties: { blockId: string, recordId: string, version: integer, query: string, sourceType: { type: 'string', enum: ['user-message', 'assistant-message'] },
+    cursor: { type: 'object', properties: { index: integer, offset: integer }, required: ['index', 'offset'], additionalProperties: false }, maxTokens: integer } },
 }
 
 async function validateOperation(action, input) {

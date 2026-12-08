@@ -62,7 +62,7 @@ export const FUNCTIONAL_GROUPS = [
     number('deliveryTimeoutMs', '辅助调用截止时间', 50, 120000, '毫秒', '提炼、复核等辅助调用也使用此截止时间。'),
   ] },
 ];
-export const FUNCTIONAL_SWITCHES = ['autoContext', 'extraction', 'deliveryCheck', 'contextV2', 'contextFoldAdjacentCards', 'observeRequestPrefixes', 'memoryConsolidationEnabled', 'privacyVaultEnabled'];
+export const FUNCTIONAL_SWITCHES = ['autoContext', 'extraction', 'deliveryCheck', 'auxiliaryCallsEnabled', 'contextV2', 'contextFoldAdjacentCards', 'observeRequestPrefixes', 'memoryConsolidationEnabled', 'privacyVaultEnabled'];
 export const FUNCTIONAL_KEYS = [...FUNCTIONAL_SWITCHES, 'contextAutomation', 'contextPreset', 'cacheAdmissionMode', ...FUNCTIONAL_GROUPS.flatMap(g => g.fields.map(f => f.key))];
 export function functionalDefaults(options = {}) {
   const contextPreset = options.contextPreset ?? 'cache-first';

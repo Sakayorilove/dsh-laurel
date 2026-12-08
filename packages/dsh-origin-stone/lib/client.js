@@ -1139,11 +1139,11 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
           : reduction > 0 ? '缺少可用的主模型输入价' : '有压缩缩减后可折算'
         const missingMoney = (missing, names) => Object.entries(missing || {}).filter(([, count]) => count > 0).map(([key, count]) => `${names[key]} ${n(count)} 次`).join('，') || '无'
         const contextState = value => ({ candidate: '已估算候选', offered: '已提供候选', suggested: '已登记建议', requested: '已选中候选', measured: '已观察',
-          'planning-budget': '本步已停止选区', 'unavailable-originals': '原文不可用', 'invalid-keep-refs': '保留项无效',
+          deferred: '已延后，原文保留', 'planning-budget': '本步已停止选区', 'unavailable-originals': '原文不可用', 'invalid-keep-refs': '保留项无效',
           'no-safe-alternative': '没有能保留证据的替代范围', sent: '已提示', queued: '已排队', running: '执行中', preparing: '分段准备中，原文保留', committed: '已提交', failed: '失败', cancelled: '已取消', cooldown: '冷却中', 'no-benefit': '收益不足，保留原文', 'circuit-open': '重复失败，已暂停重试', 'retry-ready': '服务已恢复，可重新整理', 'stale-candidate': '候选过期', read: '已回读', 'budget-refused': '预算不足', blocked: '来源或所有权待复核', 'native-switched-checkpoint-unavailable': '历史已切换，登记待恢复', ready: '已回落至整理水位', 'compression-pending': '仍高于整理水位，任务可继续', 'capacity-refused': '超过模型容量，未发送', delivered: '已注入', empty: '无可注入资料', unchanged: '沿用已有资料', 'budget-held': '本步预算不足', stale: '查询或来源已变，结果未采用', invalidated: '已提示旧来源失效' })[value] || value || '未知'
-        const contextCode = code => ({ CONTEXT_SUMMARY_INVALID_OBJECT: '摘要已返回，但字段、长度或来源引用未通过校验；原文保留，不计压缩成功。后续已有重试会按具体错误纠正，达到上限仍暂停。', CONTEXT_PREPARING: '已校验的摘要分段暂存在本次运行中，将在后续安全步骤继续；全部完成前保留原文，不计压缩成功。', CONTEXT_SUMMARY_TIMEOUT: '摘要达到截止时间；已完成分段可复用。连续失败后只开放有限次数的延后重试。', CONTEXT_SUMMARY_CANCELLED: '摘要调用被上层取消；原文保留，不计作压缩成功。', CONTEXT_SUMMARY_OUTPUT_LIMIT: '摘要输出达到上限，未接受截断内容；连续失败后只开放有限重试，切换模型也可重新评估。', CONTEXT_SUMMARY_INVALID_JSON: '模型未返回完整合法的 JSON；原文保留，等待有限重试。', CONTEXT_SUMMARY_TRANSPORT_ERROR: '摘要传输失败；原文保留，等待有限重试。', CONTEXT_NATIVE_SERVICE_UNAVAILABLE: '当前会话的压缩服务不可用；尚未生成摘要，原文保留。确认宿主预设提供压缩服务并使用修复版本；服务恢复后会在安全步骤重试。', CONTEXT_NATIVE_SERVICE_CHANGED: '生成摘要期间压缩服务发生了变化；本次保留原文，等待后续安全步骤重新整理。', CONTEXT_EXECUTION_FAILED: '整理执行失败，不能把空白收益当作正常等待。请结合事务记录和插件诊断定位。', CONTEXT_NATIVE_SERVICE_RECOVERED: '已检测到压缩服务恢复，将通过原有队列重新处理。' })[code] || code || '—'
+        const contextCode = code => ({ CONTEXT_HOT_PATH_BUDGET: '本步已达到前台等待上限，保留原文，已启动的准备可继续。', CONTEXT_QUALITY_SUMMARY_BUDGET: '本步的摘要预算不足，保留原文，后续步骤可重新评估。', CONTEXT_SUMMARY_INVALID_OBJECT: '摘要已返回，但字段、长度或来源引用未通过校验；原文保留，不计压缩成功。后续已有重试会按具体错误纠正，达到上限仍暂停。', CONTEXT_PREPARING: '已校验的摘要分段暂存在本次运行中，将在后续安全步骤继续；全部完成前保留原文，不计压缩成功。', CONTEXT_SUMMARY_TIMEOUT: '摘要达到截止时间；已完成分段可复用。连续失败后只开放有限次数的延后重试。', CONTEXT_SUMMARY_CANCELLED: '摘要调用被上层取消；原文保留，不计作压缩成功。', CONTEXT_SUMMARY_OUTPUT_LIMIT: '摘要输出达到上限，未接受截断内容；连续失败后只开放有限重试，切换模型也可重新评估。', CONTEXT_SUMMARY_INVALID_JSON: '模型未返回完整合法的 JSON；原文保留，等待有限重试。', CONTEXT_SUMMARY_TRANSPORT_ERROR: '摘要传输失败；原文保留，等待有限重试。', CONTEXT_NATIVE_SERVICE_UNAVAILABLE: '当前会话的压缩服务不可用；尚未生成摘要，原文保留。确认宿主预设提供压缩服务并使用修复版本；服务恢复后会在安全步骤重试。', CONTEXT_NATIVE_SERVICE_CHANGED: '生成摘要期间压缩服务发生了变化；本次保留原文，等待后续安全步骤重新整理。', CONTEXT_EXECUTION_FAILED: '整理执行失败，不能把空白收益当作正常等待。请结合事务记录和插件诊断定位。', CONTEXT_NATIVE_SERVICE_RECOVERED: '已检测到压缩服务恢复，将通过原有队列重新处理。' })[code] || code || '—'
         const contextCodeLabel = code => ({ CONTEXT_SUMMARY_INVALID_OBJECT: '摘要结构未通过校验', CONTEXT_PREPARING: '分段准备中', CONTEXT_SUMMARY_TIMEOUT: '摘要超时', CONTEXT_SUMMARY_CANCELLED: '摘要已取消', CONTEXT_SUMMARY_OUTPUT_LIMIT: '摘要输出达到上限', CONTEXT_SUMMARY_INVALID_JSON: '摘要格式不完整', CONTEXT_SUMMARY_TRANSPORT_ERROR: '摘要传输失败', CONTEXT_NATIVE_SERVICE_UNAVAILABLE: '压缩服务不可用', CONTEXT_NATIVE_SERVICE_CHANGED: '压缩服务已变化', CONTEXT_EXECUTION_FAILED: '执行失败', CONTEXT_NATIVE_SERVICE_RECOVERED: '压缩服务已恢复' })[code] || code
-        const summaryIssueLabel = issue => ({ 'container-shape': '摘要容器格式不符', 'entry-count': '摘要条目超过上限', 'entry-shape': '摘要条目格式不符', field: '摘要分类不符', 'text-empty': '摘要正文为空', 'text-length': '摘要正文超过字符上限', 'source-shape': '来源列表格式不符', 'source-count': '来源数量不符', 'source-duplicate': '来源重复', 'source-unknown': '引用了本段之外的来源', state: '证据状态不符', 'extra-field': '存在未允许字段', 'legacy-field': '旧格式字段不完整' })[issue] || '未记录具体校验原因'
+        const summaryIssueLabel = issue => ({ 'container-shape': '摘要容器格式不符', 'entry-count': '摘要条目超过上限', 'entry-shape': '摘要条目格式不符', field: '摘要分类不符', 'text-empty': '摘要正文为空', 'text-length': '摘要正文超过字符上限', 'source-shape': '来源列表格式不符', 'source-count': '来源数量不符', 'source-duplicate': '来源重复', 'source-unknown': '引用了本段之外的来源', state: '证据状态不符', 'extra-field': '存在未允许字段', 'legacy-field': '旧格式字段不完整', 'unsupported-quantity': '摘要数值或单位与引用原文不符' })[issue] || '未记录具体校验原因'
         const lastContext = (data?.contextEvents || []).filter(row => row.kind === 'request' || row.kind === 'recovery' && row.status === 'retry-ready').sort((a, b) => b.at.localeCompare(a.at))[0]
         const contextFailed = ['failed', 'circuit-open', 'native-switched-checkpoint-unavailable'].includes(lastContext?.status)
         const contextTitle = data?.control?.mode === 'external' ? '上下文由外部工具管理' : data?.control?.automaticCompaction === false ? '源石自动整理当前已关闭' : lastContext ? `本范围最近一次整理：${contextState(lastContext.status)}` : '尚无压缩申请记录'
@@ -1282,10 +1282,7 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
             currentCall ? h('section', { className: 'oa-detail', 'aria-label': '所选调用详情' }, h('h3', {}, `${currentCall.label} · ${date(currentCall.at)}`), h('dl', {}, ...[['提供方 / 模型', `${currentCall.provider} / ${currentCall.model}`], ['未缓存输入', n(currentCall.usage.inputTokens)], ['缓存读取 / 写入', `${n(currentCall.usage.cacheReadTokens)} / ${n(currentCall.usage.cacheWriteTokens)}`], ['输出 / 其中推理', `${n(currentCall.usage.outputTokens)} / ${n(currentCall.usage.reasoningTokens)}`], ['当时价格', currentCall.price ? `${priceSource(currentCall.price)}（${currentCall.price.automatic ? '自动参考' : currentCall.price.billingMode === 'subscription' ? '套餐按量等值' : '自定义'}）` : '调用开始时没有匹配价格，不回填历史'], ['价格 / 汇率日期', currentCall.price ? `${currentCall.price.template?.asOf || currentCall.price.catalogAsOf || currentCall.price.at?.slice(0, 10)} / ${currentCall.price.fxDate || '人民币报价'}` : '未知'], ['会话', sessionNames[currentCall.session] || currentCall.session]].flatMap(([name, value]) => [h('dt', { key: name }, name), h('dd', { key: name + '-v' }, value)]))) : null) : null,
           tab === 'prices' ? h('section', { className: 'oa-section' }, h('h3', {}, '自动匹配，特殊渠道再覆盖'), h('p', {}, '优先用你保存的渠道价格，其次精确匹配公开价目表。不能可靠匹配就保持未知。'),
             h('div', { className: 'oa-explainer' }, h('p', {}, `本地价目表 ${catalog?.asOf || '未知'} · ${n(catalog?.entries)} 条；USD/CNY ${catalog?.fx?.rate || '未知'}（${catalog?.fx?.date || '日期未知'}）。`), h('p', {}, '套餐只显示按量等值，不代表套餐账单会减少。自动金额是公开基础价参考，第三方折扣、套餐、阶梯和高峰时段可能不同；缺失缓存价按输入价参考，并在下方注明。')),
-            h('div', { className: 'oa-tools' }, h('button', { disabled: loading, onClick: () => action({ operation: 'refresh-catalog' }, '公开价目表已更新，新调用开始使用新快照。') }, '更新公开价目表与汇率'), h('a', { href: 'https://models.dev', target: '_blank', rel: 'noreferrer' }, 'models.dev'),
-              catalog?.fx?.source === 'European Central Bank (derived cross-rate)'
-                ? h('a', { href: 'https://data.ecb.europa.eu/', target: '_blank', rel: 'noreferrer' }, '汇率参考 · 欧洲中央银行')
-                : h('a', { href: 'https://www.exchangerate-api.com', target: '_blank', rel: 'noreferrer' }, 'Rates By Exchange Rate API')),
+            h('div', { className: 'oa-tools' }, h('button', { disabled: loading, onClick: () => action({ operation: 'refresh-catalog' }, '公开价目表已更新，新调用开始使用新快照。') }, '更新公开价目表与汇率'), h('a', { href: 'https://models.dev', target: '_blank', rel: 'noreferrer' }, 'models.dev'), h('a', { href: 'https://www.exchangerate-api.com', target: '_blank', rel: 'noreferrer' }, '汇率来源')),
             h(Table, { label: '渠道价格匹配', headers: ['模型 / 提供方', '匹配来源', '输入 / 缓存读 / 缓存写 / 输出', '操作'], rows: (data?.routes || []).map(route => [h(React.Fragment, {}, route.model, h('small', {}, route.provider)), route.price ? h(React.Fragment, {}, h('span', { className: 'oa-badge' }, route.price.automatic ? route.price.match === 'reference' ? '模型参考价 · 渠道未确认' : '公开渠道价 · 参考' : '自定义渠道价'), h('small', {}, priceSource(route.price)), ...(route.price.assumptions || []).map(item => h('small', { key: item }, assumption[item] || item))) : '未匹配，金额未知', route.price ? `${route.price.input} / ${route.price.cacheRead} / ${route.price.cacheWrite} / ${route.price.output} ${route.price.currency}/百万 token` : '—', h('div', { className: 'oa-tools' }, h('button', { onClick: () => beginPrice(route) }, route.price?.automatic ? '覆盖渠道价' : route.price ? '修改' : '填写价格'), route.price && !route.price.automatic ? h('button', { disabled: loading, onClick: () => action({ operation: 'reset-price', provider: route.provider, model: route.model }, '已恢复自动匹配，旧调用快照保持。') }, '恢复自动') : null)]) }),
             data && !(data.routes || []).length ? h('div', { className: 'oa-tools' },
               h('button', { type: 'button', onClick: () => beginPrice({ provider: '', model: '' }) }, '填写价格')) : null,
@@ -1746,6 +1743,9 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
             `当前加载：${(data.host?.build??data.build).version} · ${(data.host?.build??data.build).id.slice(0,12)} · ${(data.host?.build??data.build).loadedAt ? new Date((data.host?.build??data.build).loadedAt).toLocaleString('zh-CN', { hour12:false }) : '加载时间未知'}`) : null,
           h('section', { className: 'os-settings-group os-model-group', 'aria-labelledby': domId('os-ai-title') },
             h('div', { className: 'os-group-heading' }, h('div', {}, h('h3', { id: domId('os-ai-title') }, 'AI 模型'), h('p', {}, '用于记忆核对、语境理解和经验提炼。')), h('span', { className: 'os-auto-label' }, '自动审核')),
+            toggle('auxiliaryCallsEnabled', '允许额外模型调用', config.auxiliaryCallsLocked
+              ? '宿主配置已关闭辅助模型调用。'
+              : '关闭后停止发起额外模型调用。主会话和本地原文回读照常可用。', !config.auxiliaryCallsLocked),
             h('form', { className: 'os-model-form', onSubmit: saveModel },
               h('div', {}, h('label', { htmlFor: domId('os-ai-provider') }, '供应商'), h('select', { id: domId('os-ai-provider'), value: provider, disabled: settingsBusy || !ready, onChange: event => { setProvider(event.target.value); setModel(''); setModelNotice('') } },
                 h('option', { value: '' }, '跟随当前会话'), !knownProvider ? h('option', { value: provider }, `${provider}（暂不可用）`) : null,
@@ -2525,8 +2525,8 @@ body:not([data-ds-dark-theme]) .os-w[data-state=busy] .os-state{color:#AD6924}
 
 /* ---------- 堆叠容器 ---------- */
 .os-stack{position:absolute;right:0;bottom:calc(100% + 10px);display:flex;flex-direction:column;align-items:flex-end;gap:8px;width:min(300px,calc(100vw - 24px));max-height:var(--os-room);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:2px}
-.os-w[data-side=below] .os-stack{bottom:auto;top:calc(100% + 10px);flex-direction:column-reverse}
-.os-w[data-align=start] .os-stack{right:auto;left:0;align-items:flex-start}
+.os-w:is([data-drag-side=below],:not([data-drag-side])[data-side=below]) .os-stack{bottom:auto;top:calc(100% + 10px);flex-direction:column-reverse}
+.os-w:is([data-drag-align=start],:not([data-drag-align])[data-align=start]) .os-stack{right:auto;left:0;align-items:flex-start}
 
 /* ---------- 状态窗 ---------- */
 .os-card{position:relative;flex:none;width:var(--os-card-w);height:var(--os-card-h);border-radius:14px;border:1px solid var(--dsw-alias-border-l2);
@@ -2939,6 +2939,141 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
      * A small draggable instrument: one lamp, bubbles for fresh actions, and a panel for the record.
      * It consumes a current-session source. It never fetches, executes tools, or persists activity bodies.
      */
+    function clampFloat(x, y, width, height) {
+      return { x: Math.max(12, Math.min(x, globalThis.innerWidth - width - 12)),
+        y: Math.max(12, Math.min(y, globalThis.innerHeight - height - 12)) }
+    }
+
+    function stackPlacement(x, y, width, height) {
+      const anchor = y ?? height - 152
+      const above = Math.max(0, anchor - 20), below = Math.max(0, height - anchor - 56)
+      return { side: above >= below ? 'above' : 'below', room: Math.max(40, above, below),
+        align: x !== null && x < width / 2 ? 'start' : 'end' }
+    }
+
+    function paintMonitorStack(element, position, state) {
+      const stack = element.firstElementChild
+      if (!position) {
+        element.removeAttribute('data-drag-side')
+        element.removeAttribute('data-drag-align')
+        stack?.style.removeProperty('--os-room')
+        return
+      }
+      const { side, align, room } = stackPlacement(position.x, position.y, globalThis.innerWidth, globalThis.innerHeight)
+      if (element.dataset.dragSide !== side) element.dataset.dragSide = side
+      if (element.dataset.dragAlign !== align) element.dataset.dragAlign = align
+      if (!stack?.childElementCount) return
+      if (state.roomLimit === undefined) {
+        state.roomLimit = Infinity
+        // The compact card has a fixed height. Above its natural size the
+        // scroll limit makes no visual difference, so leave layout alone.
+        if (stack.childElementCount === 1 && stack.firstElementChild.matches('.os-card[data-view=compact]')) {
+          const { paddingTop, paddingBottom } = globalThis.getComputedStyle(stack)
+          state.roomLimit = Math.ceil(stack.firstElementChild.offsetHeight + parseFloat(paddingTop) + parseFloat(paddingBottom)) + 1
+        }
+      }
+      const limit = `${Math.min(room, state.roomLimit)}px`
+      if (stack.style.getPropertyValue('--os-room') !== limit) stack.style.setProperty('--os-room', limit)
+    }
+
+    // Keep pointer samples off the React/layout path. The committed position stays
+    // underneath the preview until React has installed the final left/top.
+    function useFloatDrag(root, enabled, commit, threshold = 0, paintStack) {
+      const drag = React.useRef(null), pending = React.useRef(null)
+      const clear = element => {
+        element.style.removeProperty('translate')
+        element.style.removeProperty('will-change')
+        element.dataset.dragging = 'false'
+        paintStack?.(element, null)
+      }
+      const release = state => {
+        if (state.frame) globalThis.cancelAnimationFrame(state.frame)
+        try { if (state.handle.hasPointerCapture?.(state.id)) state.handle.releasePointerCapture(state.id) } catch {}
+      }
+      const cancel = () => {
+        const state = drag.current
+        drag.current = null
+        if (state) { release(state); if (state.moved) clear(state.element) }
+        if (pending.current) { clear(pending.current); pending.current = null }
+      }
+      React.useLayoutEffect(() => {
+        if (pending.current) { clear(pending.current); pending.current = null }
+        const state = drag.current
+        if (state?.moved && paintStack) {
+          state.roomLimit = undefined
+          if (state.position) paintStack(state.element, state.position, state)
+        }
+      })
+      React.useLayoutEffect(() => cancel, [enabled])
+      const position = state => clampFloat(state.x, state.y, state.width, state.height)
+      const frame = state => {
+        state.frame = 0
+        const next = state.position = position(state)
+        const dx = next.x - state.left, dy = next.y - state.top
+        if (state.dx !== dx || state.dy !== dy) {
+          state.element.style.translate = `${dx}px ${dy}px`
+          state.dx = dx
+          state.dy = dy
+        }
+        paintStack?.(state.element, next, state)
+      }
+      const schedule = state => { if (!state.frame) state.frame = globalThis.requestAnimationFrame(() => frame(state)) }
+      const sample = (state, event) => {
+        state.x = state.originX + event.clientX - state.startX
+        state.y = state.originY + event.clientY - state.startY
+      }
+      return {
+        start(event) {
+          const element = root.current
+          if (event.button !== 0 || !event.isPrimary || !element || drag.current) return false
+          const rect = element.getBoundingClientRect()
+          drag.current = { element, handle: event.currentTarget, id: event.pointerId, startX: event.clientX,
+            startY: event.clientY, originX: rect.left, originY: rect.top, left: rect.left, top: rect.top,
+            width: rect.width, height: rect.height, dx: 0, dy: 0, moved: false, frame: 0 }
+          try { event.currentTarget.setPointerCapture(event.pointerId) } catch {}
+          return true
+        },
+        move(event) {
+          const state = drag.current
+          if (!state || state.id !== event.pointerId) return
+          if (!state.moved) {
+            const distance = Math.hypot(event.clientX - state.startX, event.clientY - state.startY)
+            if (!distance || distance < threshold) return
+            state.moved = true
+            state.element.dataset.dragging = 'true'
+            state.element.style.willChange = 'translate'
+          }
+          event.preventDefault()
+          sample(state, event)
+          schedule(state)
+        },
+        end(event) {
+          const state = drag.current
+          if (!state || state.id !== event.pointerId) return false
+          drag.current = null
+          release(state)
+          if (!state.moved) return false
+          if (event.type === 'pointerup') sample(state, event)
+          pending.current = state.element
+          if (!commit(position(state))) { clear(state.element); pending.current = null }
+          return true
+        },
+        remeasure() {
+          const state = drag.current
+          if (!state) return false
+          const rect = state.element.getBoundingClientRect()
+          state.left = rect.left - state.dx
+          state.top = rect.top - state.dy
+          state.width = rect.width
+          state.height = rect.height
+          state.roomLimit = undefined
+          if (state.moved) schedule(state)
+          return true
+        },
+        cancel,
+      }
+    }
+
     function ActivityMonitor({ activitySource, storageKey = 'origin-stone-monitor-v3' }) {
       const [architectureOpen, toggleArchitecture] = useArchitectureEnabled()
       const STATUS = { running: '进行中', succeeded: '已完成', failed: '未完成', cancelled: '已取消', unknown: '待核对' }
@@ -3035,11 +3170,9 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
       const [readAs, setReadAs] = React.useState({})
       const [hovering, setHovering] = React.useState(false)
       const [focused, setFocused] = React.useState(false)
-      const [dragging, setDragging] = React.useState(false)
       const [storageIssue, setStorageIssue] = React.useState(false)
       const root = React.useRef(null)
       const capsule = React.useRef(null)
-      const drag = React.useRef(null)
       const suppress = React.useRef(false)
       const pauseStarted = React.useRef(null)
       const known = React.useRef(new Map())
@@ -3487,20 +3620,23 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
       }, [bubbles, paused, preferences.enabled])
       const clampPosition = (x, y) => {
         const bounds = root.current?.getBoundingClientRect()
-        const width = bounds?.width || 300
-        const height = bounds?.height || 36
-        return { x: Math.min(Math.max(12, x), Math.max(12, globalThis.innerWidth - width - 12)),
-          y: Math.min(Math.max(12, y), Math.max(12, globalThis.innerHeight - height - 12)) }
+        return clampFloat(x, y, bounds?.width || 300, bounds?.height || 36)
       }
-      const moveTo = (x, y) => updatePreference(clampPosition(x, y))
+      const commitPosition = next => {
+        if (preferences.x === next.x && preferences.y === next.y) return false
+        updatePreference(next)
+        return true
+      }
+      const motion = useFloatDrag(root, preferences.enabled, commitPosition, 4, paintMonitorStack)
+      const moveTo = (x, y) => commitPosition(clampPosition(x, y))
       const currentPosition = () => {
         const bounds = root.current?.getBoundingClientRect()
         return { x: bounds?.left ?? preferences.x ?? 12, y: bounds?.top ?? preferences.y ?? 12 }
       }
-      const moveBy = (x, y) => { const current = currentPosition(); moveTo(current.x + x, current.y + y) }
-      const resetPosition = () => updatePreference({ x: null, y: null })
+      const moveBy = (x, y) => { motion.cancel(); const current = currentPosition(); moveTo(current.x + x, current.y + y) }
+      const resetPosition = () => { motion.cancel(); updatePreference({ x: null, y: null }) }
       React.useEffect(() => {
-        const reveal = () => { updatePreference({ enabled: true, x: null, y: null }); setOpen(true) }
+        const reveal = () => { motion.cancel(); updatePreference({ enabled: true, x: null, y: null }); setOpen(true) }
         const hotkey = event => {
           if (event.altKey && event.shiftKey && event.code === 'KeyO' && !event.repeat) { event.preventDefault(); reveal() }
         }
@@ -3513,46 +3649,25 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
         const resize = () => {
           setViewport(previous => previous.width === globalThis.innerWidth && previous.height === globalThis.innerHeight
             ? previous : { width: globalThis.innerWidth, height: globalThis.innerHeight })
-          if (preferences.x === null || preferences.y === null) return
-          const next = clampPosition(preferences.x, preferences.y)
-          setPreferences(previous => previous.x === next.x && previous.y === next.y ? previous : { ...previous, ...next })
+          if (motion.remeasure()) return
+          const bounds = root.current?.getBoundingClientRect()
+          if (!bounds) return
+          setPreferences(previous => {
+            if (previous.x === null || previous.y === null) return previous
+            const next = clampFloat(previous.x, previous.y, bounds.width, bounds.height)
+            return previous.x === next.x && previous.y === next.y ? previous : { ...previous, ...next }
+          })
         }
         resize()
         globalThis.addEventListener?.('resize', resize)
         const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(resize) : null
         if (root.current) observer?.observe(root.current)
         return () => { globalThis.removeEventListener?.('resize', resize); observer?.disconnect() }
-      }, [preferences.enabled, preferences.x, preferences.y])
-      const endDrag = () => {
-        const active = drag.current
-        if (!active) return
-        drag.current = null
-        suppress.current = active.moved
+      }, [preferences.enabled])
+      const endDrag = event => {
+        if (!motion.end(event)) return
+        suppress.current = true
         setTimeout(() => { suppress.current = false }, 0)
-        try { if (active.id !== null) capsule.current?.releasePointerCapture?.(active.id) } catch {}
-        setDragging(false)
-      }
-      React.useEffect(() => () => {
-        const active = drag.current
-        drag.current = null
-        try { if (active && active.id !== null) capsule.current?.releasePointerCapture?.(active.id) } catch {}
-      }, [])
-      const pointerDown = event => {
-        if (event.button !== 0 || !event.isPrimary) return
-        drag.current = { id: event.pointerId, startX: event.clientX, startY: event.clientY,
-          origin: currentPosition(), moved: false }
-        try { event.currentTarget.setPointerCapture(event.pointerId) } catch {}
-      }
-      const pointerMove = event => {
-        const active = drag.current
-        if (!active || active.id !== event.pointerId) return
-        const dx = event.clientX - active.startX
-        const dy = event.clientY - active.startY
-        if (!active.moved && Math.hypot(dx, dy) < 4) return
-        active.moved = true
-        setDragging(true)
-        event.preventDefault()
-        moveTo(active.origin.x + dx, active.origin.y + dy)
       }
       const keyboardMove = event => {
         const distance = event.shiftKey ? 64 : 24
@@ -3563,7 +3678,7 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
         if (event.key === 'Escape' && open) { event.preventDefault(); setOpen(false) }
       }
       const toggleOpen = () => { if (suppress.current) return; if (open) closeWith(); else openWith() }
-      revealOpen.current = () => { updatePreference({ enabled: true, x: null, y: null }); openWith() }
+      revealOpen.current = () => { motion.cancel(); updatePreference({ enabled: true, x: null, y: null }); openWith() }
       const keyboardFocus = node => {
         try { return !node.matches || node.matches(':focus-visible') } catch { return true }
       }
@@ -3576,10 +3691,7 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
           h('button', { type: 'button', className: 'os-reopen',
             onClick: () => updatePreference({ enabled: true }) }, '显示源石动态'))
       }
-      const anchorY = preferences.y ?? viewport.height - 152
-      const above = Math.max(0, anchorY - 20), below = Math.max(0, viewport.height - anchorY - 56)
-      const side = above >= below ? 'above' : 'below'
-      const room = Math.max(40, side === 'above' ? above : below)
+      const { side, room, align } = stackPlacement(preferences.x, preferences.y, viewport.width, viewport.height)
       const visible = available && lastSession.current === sessionId
       const visibleBubbles = visible && freshActivity ? bubbles : []
       const visibleHistory = visible ? history : []
@@ -3656,9 +3768,9 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
           storageIssue ? h('p', { className: 'os-note' }, '这次的显示设置没能存下来，当前窗口还能照常使用。') : null),
         actionsRow)
       return h(React.Fragment, {}, h('style', {}, ORIGIN_STONE_MONITOR_CSS),
-        h('div', { ref: root, className: 'os-w', 'data-dragging': dragging, 'data-paused': paused, 'data-side': side,
+        h('div', { ref: root, className: 'os-w', 'data-dragging': 'false', 'data-paused': paused, 'data-side': side,
           'data-state': state, 'data-open': open ? 'true' : 'false', 'data-anim': anim || undefined,
-          'data-align': preferences.x !== null && preferences.x < viewport.width / 2 ? 'start' : 'end',
+          'data-align': align,
           onMouseEnter: () => setHovering(true), onMouseLeave: () => setHovering(false),
           onFocus: event => { if (keyboardFocus(event.target)) setFocused(true) }, onBlur: event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) },
           onKeyDown: event => { if (event.key === 'Escape') { if (open) closeWith(); setExpanded(''); capsule.current?.focus(); event.stopPropagation() } },
@@ -3703,7 +3815,7 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
           h('div', { className: 'os-capsule', ref: capsule, role: 'button', tabIndex: 0,
             'aria-expanded': open, 'aria-label': `源石动态：${lampText}。${open ? '收起详情' : '展开详情'}`,
             'aria-describedby': `${accessibilityId}-help`,
-            onPointerDown: pointerDown, onPointerMove: pointerMove,
+            onPointerDown: motion.start, onPointerMove: motion.move,
             onPointerUp: endDrag, onPointerCancel: endDrag, onLostPointerCapture: endDrag,
             onClick: () => { if (suppress.current) return; toggleOpen() },
             onKeyDown: event => {
@@ -3985,7 +4097,7 @@ function createArchitectureView(React) {
         const [topology,setTopology]=React.useState(null),[loading,setLoading]=React.useState(false),[error,setError]=React.useState('')
         const [position,setPosition]=React.useState(()=>{try{const value=JSON.parse(globalThis.localStorage?.getItem('origin-stone-architecture-position-v06')||'null');return Number.isFinite(value?.x)&&Number.isFinite(value?.y)?value:null}catch{return null}})
         const [documentVisible,setDocumentVisible]=React.useState(()=>!document.hidden)
-        const generation=React.useRef(0),request=React.useRef(null),alive=React.useRef(true),container=React.useRef(null),drag=React.useRef(null)
+        const generation=React.useRef(0),request=React.useRef(null),alive=React.useRef(true),container=React.useRef(null)
         const load=React.useCallback(async()=>{
           const ticket=++generation.current;request.current?.abort();const controller=new AbortController();request.current=controller;setLoading(true);setError('')
           transport.setSession(snapshot.sessionId)
@@ -4001,17 +4113,68 @@ function createArchitectureView(React) {
         React.useEffect(()=>()=>transport.abortAll(),[transport])
         React.useEffect(()=>{if(Number.isSafeInteger(snapshot.architectureVersion)&&topology&&snapshot.architectureVersion!==topology.version&&!loading)load()},[snapshot.architectureVersion,topology?.version])
         React.useEffect(()=>{const update=()=>setDocumentVisible(!document.hidden);document.addEventListener('visibilitychange',update);return()=>document.removeEventListener('visibilitychange',update)},[])
-        const clamp=(x,y)=>{const rect=container.current?.getBoundingClientRect();return{x:Math.max(12,Math.min(globalThis.innerWidth-(rect?.width||320)-12,x)),y:Math.max(12,Math.min(globalThis.innerHeight-Math.min(rect?.height||400,globalThis.innerHeight-24)-12,y))}}
-        const move=(x,y)=>{const next=clamp(x,y);setPosition(next);try{globalThis.localStorage?.setItem('origin-stone-architecture-position-v06',JSON.stringify(next))}catch{}}
-        const reset=()=>{setPosition(null);try{globalThis.localStorage?.removeItem('origin-stone-architecture-position-v06')}catch{}}
-        React.useLayoutEffect(()=>{if(position){const next=clamp(position.x,position.y);if(next.x!==position.x||next.y!==position.y)move(next.x,next.y)}},[topology?.version,loading])
-        React.useEffect(()=>{const resize=()=>{if(position)move(position.x,position.y)};globalThis.addEventListener('resize',resize);return()=>globalThis.removeEventListener('resize',resize)},[position?.x,position?.y])
-        const start=event=>{if(event.button!==0||event.target.closest('button'))return;const rect=container.current?.getBoundingClientRect();if(!rect)return;drag.current={id:event.pointerId,x:event.clientX,y:event.clientY,left:rect.left,top:rect.top};event.currentTarget.setPointerCapture(event.pointerId);event.preventDefault()}
-        const end=event=>{if(drag.current?.id!==event.pointerId)return;drag.current=null;try{if(event.currentTarget.hasPointerCapture(event.pointerId))event.currentTarget.releasePointerCapture(event.pointerId)}catch{}}
-        const keyboard=event=>{if(event.target!==event.currentTarget)return;if(event.key==='Home'){event.preventDefault();reset();return}const distance=event.shiftKey?64:24,directions={ArrowLeft:[-distance,0],ArrowRight:[distance,0],ArrowUp:[0,-distance],ArrowDown:[0,distance]};const delta=directions[event.key];if(delta){event.preventDefault();const rect=container.current?.getBoundingClientRect();if(rect)move(rect.left+delta[0],rect.top+delta[1])}}
-        return h('section',{ref:container,className:'os-arch-window','aria-label':'源石实时架构悬浮窗','data-hidden':!documentVisible,style:position?{left:position.x,top:position.y,right:'auto',bottom:'auto'}:undefined,onKeyDown:event=>{if(event.key==='Escape'){event.stopPropagation();onClose()}}},
+        const positionRef = React.useRef(position)
+        const resizeSave = React.useRef(null)
+        const savePosition = next => {
+          try { globalThis.localStorage?.setItem('origin-stone-architecture-position-v06', JSON.stringify(next)) } catch {}
+        }
+        const commitPosition = (next, defer = false) => {
+          const previous = positionRef.current
+          if (previous?.x === next.x && previous?.y === next.y) return false
+          positionRef.current = next
+          setPosition(next)
+          clearTimeout(resizeSave.current)
+          resizeSave.current = defer ? setTimeout(() => { resizeSave.current = null; savePosition(next) }, 250) : null
+          if (!defer) savePosition(next)
+          return true
+        }
+        const motion = useFloatDrag(container, documentVisible, commitPosition)
+        const reset = () => {
+          motion.cancel()
+          clearTimeout(resizeSave.current)
+          resizeSave.current = null
+          positionRef.current = null
+          setPosition(null)
+          try { globalThis.localStorage?.removeItem('origin-stone-architecture-position-v06') } catch {}
+        }
+        React.useLayoutEffect(() => {
+          const element = container.current
+          const resize = () => {
+            if (motion.remeasure() || !positionRef.current || !element) return
+            const { x, y } = positionRef.current
+            const { width, height } = element.getBoundingClientRect()
+            commitPosition(clampFloat(x, y, width, height), true)
+          }
+          resize()
+          globalThis.addEventListener('resize', resize)
+          const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(resize) : null
+          if (element) observer?.observe(element)
+          return () => {
+            globalThis.removeEventListener('resize', resize)
+            observer?.disconnect()
+            if (resizeSave.current !== null) {
+              clearTimeout(resizeSave.current)
+              resizeSave.current = null
+              savePosition(positionRef.current)
+            }
+          }
+        }, [])
+        const start = event => { if (!event.target.closest('button') && motion.start(event)) event.preventDefault() }
+        const keyboard = event => {
+          if (event.target !== event.currentTarget) return
+          if (event.key === 'Home') { event.preventDefault(); reset(); return }
+          const distance = event.shiftKey ? 64 : 24
+          const delta = { ArrowLeft: [-distance, 0], ArrowRight: [distance, 0],
+            ArrowUp: [0, -distance], ArrowDown: [0, distance] }[event.key]
+          if (!delta) return
+          event.preventDefault()
+          motion.cancel()
+          const rect = container.current?.getBoundingClientRect()
+          if (rect) commitPosition(clampFloat(rect.left + delta[0], rect.top + delta[1], rect.width, rect.height))
+        }
+        return h('section',{ref:container,className:'os-arch-window','aria-label':'源石实时架构悬浮窗','data-hidden':!documentVisible,'data-dragging':'false',style:position?{left:position.x,top:position.y,right:'auto',bottom:'auto'}:undefined,onKeyDown:event=>{if(event.key==='Escape'){event.stopPropagation();onClose()}}},
           h('style',{},ARCHITECTURE_CSS),
-          h('div',{className:'os-arch-handle',role:'group',tabIndex:0,'aria-label':'移动架构悬浮窗，方向键移动，Home复位',onPointerDown:start,onPointerMove:event=>{const state=drag.current;if(state?.id===event.pointerId)move(state.left+event.clientX-state.x,state.top+event.clientY-state.y)},onPointerUp:end,onPointerCancel:end,onLostPointerCapture:end,onKeyDown:keyboard},
+          h('div',{className:'os-arch-handle',role:'group',tabIndex:0,'aria-label':'移动架构悬浮窗，方向键移动，Home复位',onPointerDown:start,onPointerMove:motion.move,onPointerUp:motion.end,onPointerCancel:motion.end,onLostPointerCapture:motion.end,onKeyDown:keyboard},
             h('span',{},'拖动移动 · 方向键微调'),h('div',{className:'os-arch-handle-actions'},h('button',{type:'button',onClick:reset},'复位'),h('button',{type:'button','aria-label':'关闭架构悬浮窗',onClick:onClose},'关闭'))),
           h(ArchitectureView,{topology,events:documentVisible&&snapshot.connection==='live'?snapshot.events:[],available:Boolean(documentVisible&&snapshot.connection==='live'&&topology&&!error&&(!Number.isSafeInteger(snapshot.architectureVersion)||snapshot.architectureVersion===topology.version)),sessionTitle:snapshot.sessionTitle||'尚未选中聊天，仅显示职责地图',mode:professional?'professional':'normal',onClose,onRefresh:load,loading,error}))
       }

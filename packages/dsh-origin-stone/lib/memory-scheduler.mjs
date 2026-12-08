@@ -160,6 +160,9 @@ export class MemoryScheduler {
         const activity = this.engine.activity.start('memory', '藏忆阁指纹', access);
         this.engine.activity.finish(activity, 'failed', { technical: 'OPTIONAL_PLUGIN_FAILURE', detail: 'curation-fingerprint-unavailable', phase: 'curation-fingerprint' });
       }
+      if (this.config.auxiliaryCallsEnabled === false) {
+        return indexed ? { state: 'indexed', count: indexed } : { state: 'idle' };
+      }
       if (settings.extraction !== false && agent && access.project && access.workspace && typeof this.engine.runtime?.requestJson === 'function' && this.engine.curationBatch?.exists()) {
         const owner = { ...access, admin: true };
         const route = JSON.stringify(this.engine.runtime.auxiliaryRoute(agent));

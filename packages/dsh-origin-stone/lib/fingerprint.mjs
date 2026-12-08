@@ -206,9 +206,21 @@ export function jaccard(a, b) {
   return agree / a.length;
 }
 
-/** Hamming distance between two 16-character SimHash hex strings. */
+const fixedSimhash = /^[0-9a-f]{16}$/i;
+
+function countBits32(bits) {
+  bits -= (bits >>> 1) & 0x55555555;
+  bits = (bits & 0x33333333) + ((bits >>> 2) & 0x33333333);
+  return Math.imul((bits + (bits >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+}
+
+/** Hamming distance between two hexadecimal SimHash values. */
 export function hammingHex(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return Number.POSITIVE_INFINITY;
+  if (a.length === 16 && b.length === 16 && fixedSimhash.test(a) && fixedSimhash.test(b)) {
+    return countBits32(parseInt(a.slice(0, 8), 16) ^ parseInt(b.slice(0, 8), 16)) +
+      countBits32(parseInt(a.slice(8), 16) ^ parseInt(b.slice(8), 16));
+  }
   let distance = 0;
   let difference = BigInt(`0x${a || '0'}`) ^ BigInt(`0x${b || '0'}`);
   while (difference) { distance += Number(difference & 1n); difference >>= 1n; }

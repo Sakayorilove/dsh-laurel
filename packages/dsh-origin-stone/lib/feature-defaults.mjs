@@ -19,7 +19,7 @@ export const CONTEXT_PRESETS = {
 
 export const FEATURE_DEFAULTS = {
   contextAutomation: 'adaptive',
-  autoContext: true, extraction: true, deliveryCheck: true, contextV2: false, observeRequestPrefixes: true, memoryConsolidationEnabled: false,
+  autoContext: true, extraction: true, deliveryCheck: true, auxiliaryCallsEnabled: true, contextV2: false, observeRequestPrefixes: true, memoryConsolidationEnabled: false,
   privacyVaultEnabled: true,
   cacheAdmissionMode: 'observe', contextNewMaterialTokens: 2048, contextSummaryTokens: 4096,
   contextWorkingLimitTokens: 277000,
