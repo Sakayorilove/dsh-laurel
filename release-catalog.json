@@ -205,7 +205,22 @@
         "en": "An operable browser in the right sidebar: page tools for open, snapshot, click, type, scroll, screenshot and annotate."
       },
       "defaultOn": false,
-      "releases": []
+      "releases": [
+        {
+          "version": "0.3.1",
+          "sha256": "d1e78732a0ecc15cdacad52f9807e5e8020cc1d88b6d2e4c1836e740787793c4",
+          "bytes": 42159,
+          "url": "https://github.com/Sakayorilove/dsh-laurel/releases/download/v0.3.1/agent-browser-0.3.1.lmod",
+          "centerApi": 1,
+          "hostVersions": [
+            "0.2.2-rc.5"
+          ],
+          "dependencies": [],
+          "notes": "修复侧栏浏览器本地预览关闭时，未完成的 HTTP 请求可能卡住当前任务的问题。",
+          "dataSchema": 1,
+          "published": true
+        }
+      ]
     },
     {
       "id": "auto-continue",
