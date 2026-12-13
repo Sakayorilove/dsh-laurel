@@ -17,7 +17,96 @@ export const CONTEXT_PRESETS = {
   },
 };
 
+/** Ceiling for the adaptive working envelope. The value is an owner-declared budget,
+ *  not a model property, so it is deliberately far above any single model window. */
+export const CONTEXT_WORKING_LIMIT_MAX = 1000000;
+
+/** How a tier treats model-backed (paid) summaries while the prefix is warm. */
+export const PAID_SUMMARY_MODES = ['always', 'cold-only', 'off'];
+
+/**
+ * Keys a maintenance tier owns outright.
+ *
+ * These keys deliberately carry no schema default: a host resolves the plugin schema
+ * before `apply()` runs, so a key with a `.default()` would arrive indistinguishable
+ * from one the owner typed and the tier bundle could never override it. Leaving them
+ * unset makes "absent" mean "the tier decides", while any explicit value — including
+ * one equal to a packaged default — is honoured. Every tier must define every key here.
+ */
+export const CONTEXT_TIER_OWNED_KEYS = new Set(['contextWorkingLimitTokens', 'contextTriggerTokens',
+  'contextTargetTokens', 'contextHardWatermarkTokens', 'contextPaidSummary', 'contextWarmPaybackRequests',
+  'contextReadTokens', 'contextSummaryTokens', 'contextQualityCapTokens',
+  'contextToolCardTokens']);
+
+/**
+ * The three owner-facing maintenance tiers.
+ *
+ * `CONTEXT_PRESETS` above configures the manual byte-valued slice controls. A tier is
+ * the adaptive contract, and it answers four separate questions that used to be tied
+ * to one number:
+ *
+ *  - WHERE maintenance is scheduled: `contextTriggerTokens`;
+ *  - HOW FAR it must shrink: `contextTargetTokens`;
+ *  - whether a WARM prefix may be rewritten at all: `contextHardWatermarkTokens`
+ *    (0 = off, so only the declared model window counts as capacity);
+ *  - whether a model summary may be PAID for while the prefix is warm:
+ *    `contextPaidSummary` (`always` | `cold-only` | `off`).
+ *
+ * Trigger and target used to be derived from one envelope (`usable * .65` and
+ * `usable * .5`), which fused the economic decision to the accuracy decision: raising
+ * the target into a high-fidelity band also raised the trigger, and lowering the
+ * trigger also forced a destructive target. The pair is now chosen so that one full
+ * cycle pays for the prefix re-cache it forces:
+ *
+ *   (trigger − target) ≥ √(target × growthPerRequest ÷ shrinkRatio)
+ *
+ * with growthPerRequest ≈ 3.3k measured on the live route (beichengm
+ * deepseek-v4.1-flash, 2026-12-09 ledger) and shrinkRatio 0.10:
+ *   balanced 120k→32k needs ≈ 89k; precise 48k→16k is forced by its own watermark
+ *   rather than by payback; economy 240k→48k needs ≈ 110k.
+ *
+ * Every tier may also set `contextHardWatermarkTokens`. It is left OFF for `balanced`
+ * and `economy` and ON (48k, below its own working limit) for `precise`, which is what
+ * the reviewed plan specified. Measured 2026-12-09 on a 60-turn session whose growth is
+ * protected user text: without it every soft tier drifted to a 930k peak at the same
+ * cost as an unmanaged session, and with it the same tiers held 206k and cost 12% less
+ * — the lever is real. It is not on by default because it makes capacity bypass the
+ * payback gate, and switching it on for the soft tiers flipped eighteen of this
+ * repository's own cache and quality-watermark gates in one run. That reconciliation is
+ * its own piece of work, so the key stays available and documented instead of silently
+ * reshaping every gate.
+ */
+export const CONTEXT_TIERS = {
+  balanced: {
+    contextWorkingLimitTokens: 160000,
+    contextTriggerTokens: 120000, contextTargetTokens: 32000,
+    contextHardWatermarkTokens: 0, contextPaidSummary: 'always',
+    contextWarmPaybackRequests: 200, contextReadTokens: 2000, contextSummaryTokens: 2048,
+    contextToolCardTokens: 1800,
+    contextQualityCapTokens: 160000,
+  },
+  precise: {
+    contextWorkingLimitTokens: 90000,
+    contextTriggerTokens: 48000, contextTargetTokens: 16000,
+    contextHardWatermarkTokens: 48000, contextPaidSummary: 'always',
+    contextWarmPaybackRequests: 200, contextReadTokens: 2000, contextSummaryTokens: 2048,
+    contextToolCardTokens: 3000,
+    contextQualityCapTokens: 90000,
+  },
+  economy: {
+    contextWorkingLimitTokens: 300000,
+    contextTriggerTokens: 240000, contextTargetTokens: 48000,
+    contextHardWatermarkTokens: 0, contextPaidSummary: 'off',
+    contextWarmPaybackRequests: 20, contextReadTokens: 1200, contextSummaryTokens: 1536,
+    contextToolCardTokens: 900,
+    contextQualityCapTokens: 320000,
+  },
+};
+
 export const FEATURE_DEFAULTS = {
+  contextTier: 'balanced',
+  contextTriggerTokens: 0, contextTargetTokens: 0, contextHardWatermarkTokens: 0,
+  contextPaidSummary: 'always',
   contextAutomation: 'adaptive',
   autoContext: true, extraction: true, deliveryCheck: true, auxiliaryCallsEnabled: true, contextV2: false, observeRequestPrefixes: true, memoryConsolidationEnabled: false,
   privacyVaultEnabled: true,
@@ -25,6 +114,7 @@ export const FEATURE_DEFAULTS = {
   contextWorkingLimitTokens: 277000,
   contextQualityCapTokens: 280000, contextBurstProtection: true,
   contextChunkTokens: 12000, contextMaxSummaryCalls: 8, contextReadTokens: 6000,
+  contextToolCardTokens: 1800,
   // contextHotPathMs is how long a step may block the main task on a paid summary
   // before deferring it; contextTimeoutMs/contextAdaptiveWaitMs are the background
   // budget for the summary call itself once work is underway.

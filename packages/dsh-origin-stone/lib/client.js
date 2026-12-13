@@ -1629,7 +1629,7 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
               h('div',{},h('label',{htmlFor:domId('os-project-existing')},'已有项目'),h('select',{id:domId('os-project-existing'),value:selected,required:true,onChange:e=>setSelected(e.target.value)},h('option',{value:''},'选择项目'),...items.map(item=>h('option',{key:item.id,value:item.id},item.label)))),
               h('div',{},h('label',{htmlFor:domId('os-project-target')},'目标工作会话'),h('select',{id:domId('os-project-target'),value:target,onChange:e=>setTarget(e.target.value)},h('option',{value:''},'当前会话'),...scopes.map((scope,index)=>h('option',{key:scope.sessionId,value:scope.sessionId},sessionName(sessionState?.byId?.[scope.sessionId],scope,index))))),h('button',{type:'submit',disabled:busy||!selected},'核对并绑定'))):null)
       }
-      function Diagnostics({ data, busy, run, refresh, scopes = [], session = '', sessionState, onTab }) {
+      function Diagnostics({ data, busy, run, refresh, scopes = [], session = '', sessionState, onTab, TierSettings }) {
         const storedConfig = data?.settings || {}, ready = Boolean(data?.settings)
         const [optimistic, setOptimistic] = React.useState({})
         const [drafts, setDrafts] = React.useState({}), [notices, setNotices] = React.useState({})
@@ -1778,15 +1778,10 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
             toggle('recallEnabled', '自动提供相关记忆', '把当前任务用得上的记忆交给会话 AI。'),
             toggle('resultReductionEnabled', '自动精简重复内容', '合并重复读取的内容，保留原文供需要时查阅。'),
             toggle('cachedPreparationEnabled', '后台整理节省用量', '满足复用条件时减少重复输入，实际费用可在用量页查看。'),
-            toggle('autoContext', '自动压缩长对话', '材料增长或窗口压力达到门槛后，在安全步骤整理；外部管理模式下不执行。'),
-            selectSetting('contextAutomation', '压缩策略', '按模型窗口和请求压力安排整理。连续低命中可延后可选整理，主任务继续执行。', [{ value: 'adaptive', label: '自动自适应（推荐）' }, { value: 'manual', label: '手动参数' }]),
-            h('p', { className: 'os-hint', role: 'status' }, config.contextAutomation === 'adaptive' ? '自动自适应已启用。分层折叠遵循实际配置，下方参数用于手动模式。' : '正在使用手动参数，按所选档位和分层折叠开关执行。'),
-            config.contextAutomation !== 'adaptive' ? selectSetting('contextPreset', '压缩档位', '切换后重置八项压缩参数；可在下面展开微调。', schema?.presets || []) : null,
-            config.contextAutomation !== 'adaptive' ? h('p', { className: 'os-hint' }, selectedPreset?.help, presetAdjusted ? ' 当前档位参数已微调。' : '') : null,
-            config.contextAutomation !== 'adaptive' && presetAdjusted ? h('div', { className: 'os-group-links' }, h('button', { type: 'button', disabled: settingsBusy || !ready, onClick: async () => {
-              const result = await update({ contextPreset: config.contextPreset });
-              if (result !== undefined && alive.current) { setDrafts(previous => ({ ...previous, compression: {} })); setNotices(previous => ({ ...previous, compression: null })) }
-            } }, '恢复档位参数')) : null,
+            // The tier page owns automatic compression: its watermarks, its summary
+            // policy and its own on/off switch. Manual knobs moved into 功能参数 below,
+            // so the everyday surface is one choice instead of a field list.
+            TierSettings ? h(TierSettings) : null,
             h('div', { className: 'os-setting-row' }, h('div', {}, h('strong', {}, '长对话整理方式'), h('p', {}, '已使用其他压缩插件时，交给外部工具管理。')),
               h('select', { className: 'os-inline-select', 'aria-label': '上下文管理方式', value: config.contextMode || 'managed', disabled: settingsBusy || !ready, onChange: event => update({ contextMode: event.target.value }) }, h('option', { value: 'managed' }, '源石管理'), h('option', { value: 'external' }, '外部工具管理'))),
             h('div', { className: 'os-group-links' }, h('button', { type: 'button', onClick: () => onTab?.('costs') }, '查看用量与费用'))),
@@ -1795,6 +1790,13 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
             toggle('deliveryCheck', '自动核查交付', '在回答结束时核查；自动修订次数由下面的参数控制。')),
           h('section', { className: 'os-settings-group', 'aria-labelledby': domId('os-parameters-title') },
             h('div', { className: 'os-group-heading' }, h('div', {}, h('h3', { id: domId('os-parameters-title') }, '功能参数'), h('p', {}, '展开后按组保存。功能关闭时也可预先设置；保存不会清空已发生的用量或预算预留。'))),
+            selectSetting('contextAutomation', '压缩策略', '按模型窗口和请求压力安排整理。连续低命中可延后可选整理，主任务继续执行。', [{ value: 'adaptive', label: '自动自适应（推荐）' }, { value: 'manual', label: '手动参数' }]),
+            config.contextAutomation !== 'adaptive' ? selectSetting('contextPreset', '压缩档位', '切换后重置八项压缩参数；可在下面展开微调。', schema?.presets || []) : null,
+            config.contextAutomation !== 'adaptive' ? h('p', { className: 'os-hint' }, selectedPreset?.help, presetAdjusted ? ' 当前档位参数已微调。' : '') : null,
+            config.contextAutomation !== 'adaptive' && presetAdjusted ? h('div', { className: 'os-group-links' }, h('button', { type: 'button', disabled: settingsBusy || !ready, onClick: async () => {
+              const result = await update({ contextPreset: config.contextPreset });
+              if (result !== undefined && alive.current) { setDrafts(previous => ({ ...previous, compression: {} })); setNotices(previous => ({ ...previous, compression: null })) }
+            } }, '恢复档位参数')) : null,
             config.contextAutomation !== 'adaptive' ? toggle('contextV2', '启用分层折叠', '启用后可以分层折叠并保留原文索引。') : null,
             config.contextAutomation !== 'adaptive' ? selectSetting('cacheAdmissionMode', '缓存约束方式', '此约束仅用于手动模式的上下文整理。', [{ value: 'observe', label: '仅观察' }, { value: 'enforce', label: '强制约束' }]) : null,
             toggle('observeRequestPrefixes', '观察请求前缀复用', '记录请求前缀的复用情况，供用量诊断使用。'),
@@ -2302,6 +2304,7 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
       function PanelBody({ sessionState, boundSessionId }) {
         const [tab, setTab] = React.useState('home')
         const professional = false
+        const TierSettings = React.useMemo(() => createTierSettings(transport), [transport])
         const [query, setQuery] = React.useState('')
         const [kind, setKind] = React.useState('')
         const [rows, setRows] = React.useState(null)
@@ -2407,7 +2410,7 @@ body:not([data-ds-dark-theme]) .os-analytics[data-oa-theme=ink]{
             tab === 'home' && session ? h(ContextRequestControl, { key: session, run, busy }) : null,
             tab === 'records' && session ? h(HistoryImport, { key: session, run, busy, changed: () => search(kind, query) }) : null,
             tab === 'curation' && session ? h(CurationDesk, { key: session, busy, run, onRead: (id, version) => { setTab('records'); setRows(null); open(id, version) } }) :
-            tab === 'costs' ? h(Analytics, { key: session, session, initialScope: 'global', embedded: true, sessionNames: Object.fromEntries(Object.entries(sessionState?.byId || {}).map(([id, item], i) => [id, sessionName(item, { sessionId: id }, i)])) }) : !session ? h('div', { className: 'os-empty' }, h('p', {}, followMessage), h('p', {}, scopesReady && activeSession ? '请在当前会话发送一条消息或等待加载完成，然后刷新。源石不会自动改选另一段会话。' : '回到聊天打开你要继续的会话，源石会自动跟随。也可以展开上方“查看其他会话”手动选择。'), h('small', {}, '此处选择只影响面板查看范围。插件是否自动工作，由启用状态和运行设置决定。')) : tab === 'home' ? h(Overview, { rows, loading, diagnostics, taskState, busy, run, professional, onTab: changeTab, onRecord: navigateRecord }) : tab === 'settings' ? h(Diagnostics, { key: session, data: diagnostics, busy, run, refresh: refreshDiagnostics, professional, scopes, session, sessionState, onTab:changeTab }) : tab === 'sharing' ? h(Sharing, { key: session, scopes, session, busy, run, sessionState }) : tab === 'memory' ? h(MemoryWorkbench, { key: session, busy, run, onRead: (id, version) => { setTab('records'); setRows(null); open(id, version) }, onLearning: () => changeTab('learning') }) : tab === 'review' ? h(ReviewDesk, { key:session, busy, run, onRead: id => { setTab('records'); open(id) }, canApprove:diagnostics?.permissions?.approve===true }) : tab === 'knowledge' ? h(KnowledgePages, { key: session, busy, run, onRead: (id, version) => { setTab('records'); setRows(null); open(id, version) } }) : tab === 'rules' ? h(Rules, { key: session, busy, run, session }) : tab === 'learning' ? h(Learning, { key: session, busy, run }) : h(React.Fragment, {},
+            tab === 'costs' ? h(Analytics, { key: session, session, initialScope: 'global', embedded: true, sessionNames: Object.fromEntries(Object.entries(sessionState?.byId || {}).map(([id, item], i) => [id, sessionName(item, { sessionId: id }, i)])) }) : !session ? h('div', { className: 'os-empty' }, h('p', {}, followMessage), h('p', {}, scopesReady && activeSession ? '请在当前会话发送一条消息或等待加载完成，然后刷新。源石不会自动改选另一段会话。' : '回到聊天打开你要继续的会话，源石会自动跟随。也可以展开上方“查看其他会话”手动选择。'), h('small', {}, '此处选择只影响面板查看范围。插件是否自动工作，由启用状态和运行设置决定。')) : tab === 'home' ? h(Overview, { rows, loading, diagnostics, taskState, busy, run, professional, onTab: changeTab, onRecord: navigateRecord }) : tab === 'settings' ? h(Diagnostics, { key: session, data: diagnostics, busy, run, refresh: refreshDiagnostics, professional, scopes, session, sessionState, onTab:changeTab, TierSettings }) : tab === 'sharing' ? h(Sharing, { key: session, scopes, session, busy, run, sessionState }) : tab === 'memory' ? h(MemoryWorkbench, { key: session, busy, run, onRead: (id, version) => { setTab('records'); setRows(null); open(id, version) }, onLearning: () => changeTab('learning') }) : tab === 'review' ? h(ReviewDesk, { key:session, busy, run, onRead: id => { setTab('records'); open(id) }, canApprove:diagnostics?.permissions?.approve===true }) : tab === 'knowledge' ? h(KnowledgePages, { key: session, busy, run, onRead: (id, version) => { setTab('records'); setRows(null); open(id, version) } }) : tab === 'rules' ? h(Rules, { key: session, busy, run, session }) : tab === 'learning' ? h(Learning, { key: session, busy, run }) : h(React.Fragment, {},
               h('p', { className: 'os-intro' }, tab === 'review' ? '这些是 AI 整理出的待确认内容。点开一条，对照原话看理解是否准确，再决定采纳、修改或停用。尚未采纳的内容不会自动成为正式约定。' : tab === 'tasks' ? '按任务名称查看目标、已完成的步骤和下一步。选择一个旧任务，就可以把它作为当前会话要接着做的事情。' : '这里可以查看保存的原话、已采纳的约定和方法。觉得记错了，可以点开查看来源，再更正或停用。'),
               tab === 'records' ? h('details', { className: 'os-advanced' }, h('summary', {}, '手动补充内容（高级）'), h(CandidateForm, { busy, run, changed: () => search() })) : null,
               h('form', { className: 'os-toolbar', onSubmit: (e) => { e.preventDefault(); search(tab === 'tasks' ? 'STATE' : kind, query) } }, h('label', { htmlFor: domId('os-query') }, '搜索'), h('input', { id: domId('os-query'), value: query, onChange: (e) => setQuery(e.target.value), placeholder: '关键词、决定、失败原因或流程名称', autoComplete: 'off' }), tab === 'records' ? h('select', { 'aria-label': '记录类型', value: kind, onChange: (e) => { setKind(e.target.value); search(e.target.value, query) } }, h('option', { value: '' }, '全部类型'), ...Object.entries(KINDS).map(([id, label]) => h('option', { key: id, value: id }, label))) : null, h('button', { type: 'submit', disabled: loading }, '查找')),
@@ -3726,7 +3729,17 @@ body:not([data-ds-dark-theme]) .os-card>.os-halo{filter:brightness(.5) saturate(
         h('path', { d: 'M2.8 2.8 9.2 9.2M9.2 2.8 2.8 9.2' }))
       const emptyView = h('p', { className: 'os-empty' }, '这里还没有动静。',
         h('small', {}, available ? '源石真的做了什么，才会出现在这里。' : '连上当前聊天之后，才会显示它实际做了什么。'))
+      const maintenance = snapshot?.inputReading?.maintenance
       const notesView = h(React.Fragment, {},
+        available && maintenance?.target ? h('p', { className: 'os-note', 'aria-label': '整理目标' },
+          `目标 ${num(maintenance.target)} token。`,
+          maintenance.base > 0 ? `固定输入约 ${num(maintenance.base)}。` : '',
+          maintenance.effective > maintenance.target ? `当前按 ${num(maintenance.effective)} 整理。` : '',
+          Number.isFinite(maintenance.saved) ? `上次整理估计减少 ${num(maintenance.saved)}。` : '',
+          maintenance.status === 'limited' ? '当前可用空间不足，预算或材料变化后再试。'
+            : maintenance.reason === 'cache-held' ? '改写缓存暂不划算，后续请求会重新估算。'
+            : maintenance.reason === 'foreground-budget' ? '本次整理时间已用完，下一步继续检查。'
+            : maintenance.reason === 'no-candidate' ? '暂时没有可安全整理的历史。' : '') : null,
         available && snapshot.inputReading?.estimate ? h('p', { className: 'os-note', 'aria-label': '完整输入估计' },
           `最近一次请求的完整输入估计：${num(snapshot.inputReading.estimate.tokens)} token。${['failed','cancelled','interrupted'].includes(snapshot.inputReading.lastOutcome) ? '最近请求未成功；失败不表示上下文已清空。' : ''}`) : null,
         available && snapshot.inputReading?.lastSuccessful ? h('p', { className: 'os-note', 'aria-label': '上次成功输入' },
@@ -4238,15 +4251,141 @@ function createArchitectureView(React) {
       }
     }
 
+    // The maintenance tier is the whole compression contract, so this page shows three
+    // choices and the watermarks each one resolves to, instead of asking the owner to
+    // reason about forty interacting fields. It is the plugin's settings page in the
+    // settings list (`settings.section`) and the same component tops the sidebar panel;
+    // the sidebar keeps its memory, archive and project views.
+    const TIER_ORDER = ['balanced', 'precise', 'economy']
+    const TIER_BADGE = { balanced: '默认', precise: '最准', economy: '最省' }
+    const TIER_BAND = { balanced: '32K ↔ 120K', precise: '16K ↔ 48K', economy: '48K ↔ 240K' }
+    const PAID_LABEL = { always: '总是允许', 'cold-only': '只在冷时刻', off: '关闭' }
+    const tokenText = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value).toLocaleString('en-US') : '关闭'
+    const TIER_PANEL_CSS = `
+.os-tier{font:14px/1.6 var(--dsw-font-family);color:var(--dsw-alias-label-primary);max-width:600px}
+.os-tier h3{font-size:17px;font-weight:600;margin:0;letter-spacing:-.01em}
+.os-tier p{margin:0}
+.os-tier-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:16px}
+.os-tier-head p{font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);margin-top:4px;max-width:52ch}
+.os-tier-chip{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:11px;line-height:24px;padding:0 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary)}
+.os-tier-dot{width:8px;height:8px;border-radius:50%;background:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary))}
+.os-tier-dot[data-active=true]{background:var(--dsw-alias-state-success-primary)}
+.os-tier-options{display:grid;gap:10px;margin-bottom:16px}
+.os-tier-option{display:grid;gap:2px;text-align:left;font:inherit;color:inherit;cursor:pointer;padding:12px 14px;border-radius:var(--dsw-radius-md);border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-settings-card-fill)}
+.os-tier-option[data-active=true]{border-color:var(--dsw-alias-brand-primary);box-shadow:inset 3px 0 0 var(--dsw-alias-brand-primary)}
+.os-tier-option:disabled{opacity:.6;cursor:default}
+.os-tier-option:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.os-tier-option strong{font-size:14px;font-weight:600;display:flex;align-items:baseline;gap:8px}
+.os-tier-option strong em{font-style:normal;font-size:11px;font-weight:400;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l3);border-radius:999px;padding:0 8px;line-height:18px}
+.os-tier-option span{font-size:12px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.os-tier-option small{font-size:12px;line-height:19px;color:var(--dsw-alias-label-secondary);margin-top:4px}
+.os-tier-numbers{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px 18px;margin:0;padding:14px 0 0;border-top:1px solid var(--dsw-alias-border-l3)}
+.os-tier-numbers div{min-width:0}
+.os-tier-numbers dt{font-size:11px;color:var(--dsw-alias-label-secondary)}
+.os-tier-numbers dd{margin:2px 0 0;font-size:13px;font-variant-numeric:tabular-nums}
+.os-tier-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l3)}
+.os-tier-foot p{font-size:12px;color:var(--dsw-alias-label-secondary)}
+.os-tier-toggle{display:flex;align-items:center;gap:10px;font-size:13px;cursor:pointer}
+.os-tier-toggle input{width:40px;height:24px;accent-color:var(--dsw-alias-brand-primary)}
+.os-tier-link{border:0;background:transparent;padding:4px 0;min-height:32px;font:inherit;font-size:12px;color:var(--dsw-alias-brand-primary);cursor:pointer;text-align:left}
+.os-tier-link:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.os-tier-error{font-size:12px;color:var(--dsw-alias-state-error-primary,var(--dsw-alias-label-primary))}
+.os-tier-hint{font-size:12px;color:var(--dsw-alias-label-secondary)}
+`
+    /** One page for every surface that configures context maintenance. */
+    function createTierSettings(transport) {
+      return function TierSettings({ link = null } = {}) {
+        const idPrefix = React.useId()
+        const [data, setData] = React.useState(null)
+        const [error, setError] = React.useState('')
+        const [notice, setNotice] = React.useState('')
+        const [busy, setBusy] = React.useState(false)
+        const alive = React.useRef(true)
+        React.useEffect(() => () => { alive.current = false }, [])
+        const load = React.useCallback(async () => {
+          try {
+            const value = await transport.call('status')
+            if (alive.current) { setData(value || {}); setError('') }
+          } catch (failure) { if (alive.current) setError(messageOf(failure)) }
+        }, [])
+        React.useEffect(() => { load() }, [load])
+        const save = async patch => {
+          setBusy(true); setNotice('')
+          try {
+            const value = await transport.call('settings', { operation: 'update', ...patch })
+            if (!alive.current) return
+            setData(previous => ({ ...previous, settings: value }))
+            setNotice('已保存，从下一步开始生效。')
+          } catch (failure) {
+            if (alive.current) setNotice(`保存失败：${messageOf(failure)}`)
+          } finally { if (alive.current) setBusy(false) }
+        }
+        const settings = data?.settings || null
+        const schema = data?.settingsSchema
+        const ready = Boolean(settings)
+        const current = settings?.contextTier || 'balanced'
+        const tiers = Array.isArray(schema?.tiers) && schema.tiers.length
+          ? schema.tiers : TIER_ORDER.map(value => ({ value, label: value, help: '' }))
+        const paidLabel = Object.fromEntries((schema?.paidSummary || []).map(row => [row.value, row.label]))
+        const rows = settings ? [
+          ['整理触发线', tokenText(settings.contextTriggerTokens)],
+          ['压缩目标', tokenText(settings.contextTargetTokens)],
+          ['硬水位', Number(settings.contextHardWatermarkTokens) > 0 ? tokenText(settings.contextHardWatermarkTokens) : '关闭'],
+          ['付费摘要', paidLabel[settings.contextPaidSummary] || PAID_LABEL[settings.contextPaidSummary] || '—'],
+          ['工作上限', tokenText(settings.contextWorkingLimitTokens)],
+          ['热缓存回本窗口', `${Number(settings.contextWarmPaybackRequests) || 0} 个请求`],
+        ] : []
+        return h('section', { className: 'os-tier', 'aria-label': '源石压缩档位' },
+          h('style', {}, TIER_PANEL_CSS),
+          h('div', { className: 'os-tier-head' },
+            h('div', {}, h('h3', {}, '源石 · 压缩档位'),
+              h('p', {}, '档位决定什么时候整理、整理到多小，以及前缀还热的时候允不允许为摘要花钱。选一个就够 —— 下面列出的是它实际生效的值。')),
+            h('span', { className: 'os-tier-chip' },
+              h('span', { className: 'os-tier-dot', 'data-active': data?.enabled === true }),
+              data?.enabled === true ? '工作中' : ready ? '已暂停' : '读取中')),
+          error ? h('p', { className: 'os-tier-error', role: 'status' }, error) : null,
+          !error && !ready ? h('p', { className: 'os-tier-hint', role: 'status' }, '正在读取当前设置…') : null,
+          ready ? h(React.Fragment, {},
+            h('div', { className: 'os-tier-options', role: 'radiogroup', 'aria-label': '压缩档位' },
+              ...tiers.map(tier => {
+                const active = current === tier.value
+                return h('button', { key: tier.value, type: 'button', role: 'radio', 'aria-checked': active, 'data-active': active,
+                  className: 'os-tier-option', disabled: busy,
+                  onClick: () => { if (!active && !busy) save({ contextTier: tier.value }) } },
+                  h('strong', {}, tier.label || tier.value, TIER_BADGE[tier.value] ? h('em', {}, TIER_BADGE[tier.value]) : null),
+                  h('span', {}, TIER_BAND[tier.value] || ''),
+                  tier.help ? h('small', {}, tier.help) : null)
+              })),
+            h('dl', { className: 'os-tier-numbers' }, ...rows.map(([label, value]) => h('div', { key: label },
+              h('dt', {}, label), h('dd', {}, value)))),
+            h('div', { className: 'os-tier-foot' },
+              h('label', { className: 'os-tier-toggle', htmlFor: `${idPrefix}-autocontext` },
+                h('input', { id: `${idPrefix}-autocontext`, type: 'checkbox', role: 'switch',
+                  'aria-label': '自动压缩长对话', checked: settings.autoContext === true,
+                  disabled: busy, onChange: event => save({ autoContext: event.target.checked }) }),
+                h('span', {}, settings.autoContext === true ? '自动压缩长对话：开' : '自动压缩长对话：关')),
+              link ? h('button', { type: 'button', className: 'os-tier-link', onClick: link.onClick }, link.label) : null),
+            notice ? h('p', { role: 'status', className: 'os-tier-hint' }, notice) : null) : null)
+      }
+    }
+
     function createSettingsEntry(sidebarRight) {
+      // The entry panel owns its transport for its own lifetime, like the sidebar tab.
+      function MountedEntry(props) {
+        const transport = React.useMemo(() => createTransport(), [])
+        const TierSettings = React.useMemo(() => createTierSettings(transport), [transport])
+        React.useEffect(() => () => transport.abortAll(), [transport])
+        return h(TierSettings, props)
+      }
       return function SettingsEntry({ close } = {}) {
         const [error, setError] = React.useState('')
-        return h('section', { className: 'os-entry' }, h('style', {}, NATIVE_PANEL_CSS), h('h2', {}, '源石'), h('p', {}, '在聊天右侧的“开始”工具区选择“源石设置”，即可查看记忆、项目进度与设置。'),
-          h('button', { onClick: () => {
+        return h('div', {},
+          h(MountedEntry, { link: { label: '打开源石设置', onClick: () => {
             if (!sidebarRight.mounted.getSnapshot()) { setError('请先打开一个聊天会话，再从原生侧栏选择“源石设置”。'); return }
             sidebarRight.openTab(NATIVE_TAB_KIND)
             close?.()
-          } }, '打开源石设置'), error ? h('p', { role: 'status' }, error) : null)
+          } } }),
+          error ? h('p', { className: 'os-tier-error', role: 'status', style: { padding: '0 0 16px' } }, error) : null)
       }
     }
 

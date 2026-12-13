@@ -42,6 +42,26 @@ function discoveryQueries(query) {
   return [...terms].filter(Boolean).slice(0, 12);
 }
 
+// Only probe ordinary words after an exhaustive empty search. Never stem a
+// path, version, quoted literal or identifier, or replace a primary cursor.
+export function wordForms(query) {
+  if (!/^[a-zA-Z ]{4,120}$/u.test(query)) return '';
+  const forms = new Set();
+  for (const word of tokens(query).slice(0, 6)) {
+    if (word.length < 4 || correctionStop.has(word)) continue;
+    if (/ies$/u.test(word)) forms.add(word.slice(0,-3)+'y');
+    else if (/[^suai]s$/u.test(word)) forms.add(word.slice(0,-1));
+    else if (word.endsWith('ing') && word.length >= 7) forms.add(word.slice(0,-3));
+    else if (word.endsWith('ed') && word.length >= 6) forms.add(word.slice(0,-2));
+    else {
+      forms.add(/[^aeiou]y$/u.test(word) ? word.slice(0,-1)+'ies' : word+'s');
+      forms.add(word.endsWith('e') ? word+'d' : word+'ed');
+      forms.add(word.replace(/e$/u,'')+'ing');
+    }
+  }
+  return [...forms].filter(w=>w.length>=4).join(' ');
+}
+
 function exactKeys(query) {
   const candidates = String(query ?? '').match(/[A-Za-z0-9_:.@-]{4,256}/g) ?? [];
   return [...new Set(candidates.filter(value => /[_:.@-]|\d/u.test(value)))].slice(0, 8);
@@ -274,6 +294,13 @@ export function recallCandidates(store, request, access, ranking = recallRanking
   // Run supplemental probes only on the first page. All channels share the
   // same scope, status and time filters, including exact metadata matches.
   const keys = request.cursor ? [] : exactKeys(queryText);
+  if (!request.cursor && !primaryHits.length && primaryHits.coverage?.complete && !options.includeInactive) {
+    const forms = wordForms(queryText);
+    if (forms) {
+      const hits = search(forms, { ...options, limit:Math.min(8,options.limit), verifiedOnly:true }, 'word-form');
+      discovery.push(...hits.map(item=>({...item,retrievalChannel:'word-form'})));
+    }
+  }
   if (keys.length) discovery.push(...search('', { ...options, exactKeys: keys, limit: Math.min(options.limit, 8) }, 'exact-key')
     .map(item => ({ ...item, retrievalChannel: 'exact-key' })));
   const { visible } = ranking;

@@ -62,17 +62,17 @@ export function estimateRequest(options, meter, llm) { return requestPrices(opti
 export class ProjectedInputPressure {
   #observed = new WeakMap();
 
-  observe(session, { provider, model }, estimate, input) {
+  observe(session, { provider, model, projectionKey }, estimate, input) {
     if (!Number.isSafeInteger(estimate) || estimate < 4096 || !Number.isSafeInteger(input) || input <= 0) return;
     const prior = this.#observed.get(session);
-    const ratios = prior?.provider === provider && prior.model === model ? prior.ratios.slice(-2) : [];
+    const ratios = prior?.provider === provider && prior.model === model && prior.projectionKey === projectionKey ? prior.ratios.slice(-2) : [];
     ratios.push(input / estimate);
-    this.#observed.set(session, { provider, model, ratios });
+    this.#observed.set(session, { provider, model, projectionKey, ratios });
   }
 
-  estimate(session, { provider, model }, tokens) {
+  estimate(session, { provider, model, projectionKey }, tokens) {
     const row = this.#observed.get(session);
-    if (!row || row.provider !== provider || row.model !== model) return tokens;
+    if (!row || row.provider !== provider || row.model !== model || row.projectionKey !== projectionKey) return tokens;
     return Math.ceil(tokens * Math.max(1, ...row.ratios));
   }
 }
@@ -100,13 +100,17 @@ const modelMessage = message => JSON.stringify({ role: message.role, content: me
  */
 export function measureRequest(agent, options, meter, llm, historySnapshot) {
   const pricing = requestPrices(options, meter, llm), inputEstimate = pricing.total;
-  if (!agent?.session || typeof meter?.measure !== 'function') return { inputTokens: inputEstimate, inputEstimate, nativeMeasurement: null, estimator: 'host-compatible-heuristic', completeInputKnown: false };
+  // System prompt and tool schemas are the incompressible base of every request.
+  // Keep them separate so the scheduler can check whether its target is reachable
+  // at all instead of chasing a number below the fixed floor.
+  const fixedTokens = pricing.system + pricing.tools;
+  if (!agent?.session || typeof meter?.measure !== 'function') return { inputTokens: inputEstimate, inputEstimate, fixedTokens, nativeMeasurement: null, estimator: 'host-compatible-heuristic', completeInputKnown: false };
   const measurement = meter.measure(agent.session, envelope(options, agent.session.requestHeader?.()));
   const history = historySnapshot ?? agent.session.deriveMessages();
   const messages = options.messages ?? [];
   if (history.length <= messages.length && history.every((message, index) => message === messages[index])) {
     const additionalTokens = pricing.system + pricing.messages.slice(history.length).reduce((sum, tokens) => sum + tokens, 0);
-    return { inputTokens: measurement.totalTokens + additionalTokens, inputEstimate, nativeMeasurement: measurement.totalTokens,
+    return { inputTokens: measurement.totalTokens + additionalTokens, inputEstimate, fixedTokens, nativeMeasurement: measurement.totalTokens,
       additionalTokens, estimator: 'native-meter-plus-uncommitted-input', completeInputKnown: true };
   }
   const remaining = new Map();
@@ -117,7 +121,7 @@ export function measureRequest(agent, options, meter, llm, historySnapshot) {
     if (count) remaining.set(key, count - 1);
     else additionalTokens += pricing.messages[index];
   }
-  return { inputTokens: measurement.totalTokens + additionalTokens, inputEstimate, nativeMeasurement: measurement.totalTokens,
+  return { inputTokens: measurement.totalTokens + additionalTokens, inputEstimate, fixedTokens, nativeMeasurement: measurement.totalTokens,
     additionalTokens, estimator: 'native-meter-plus-uncommitted-input', completeInputKnown: true };
 }
 

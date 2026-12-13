@@ -56,7 +56,16 @@ export class ContextScheduler {
   receipt(state, row) {
     if (row.status === 'no-benefit') {
       state.noBenefit.set(materialKey(row), { id: row.id, at: row.at, status: row.status, code: row.code });
-      if (state.noBenefit.size > 256) state.noBenefit.delete(state.noBenefit.keys().next().value);
+      // The budget regime is kept beside the verdict rather than inside it: the
+      // entry shape is persisted and read back, and it must keep the shape it had.
+      // A plain object, not a Map — the scheduler state is JSON-serialised, and a
+      // Map would come back as an empty object and read as "no regime recorded".
+      // Only a budget-limited verdict carries one; every other verdict is
+      // material-scoped exactly as before.
+      if (row.code === 'CONTEXT_FIXED_BUDGET_LIMITED' && row.condition !== undefined) {
+        state.regime = state.regime || {}; state.regime[materialKey(row)] = row.condition;
+      }
+      this.trimVerdicts(state);
     }
     const previous = state.receipts.find(item => item.id === row.id);
     if (previous) Object.assign(previous, row); else state.receipts.push(row);
@@ -65,18 +74,62 @@ export class ContextScheduler {
     if(state.key) this.persist(state.key,this.sessions.get(state.key));
     return { ...row };
   }
-  isNoBenefit(key, request) { return this.state(key).noBenefit.has(materialKey(request)); }
-  rememberNoBenefit(key, requests) {
+  /** Whether the same material is already known to be unprofitable.
+   *
+   *  A verdict names a reason. A *budget-limited* verdict also names the budget
+   *  regime it was reached under, and only that kind of verdict is re-askable: it
+   *  said "there was no room", which stops being true the moment there is room.
+   *  An ordinary "this material does not shrink" verdict stays material-scoped
+   *  exactly as before, so steady runs do not rescan. */
+  trimVerdicts(state) {
+    while (state.noBenefit.size > 256) {
+      const oldest = state.noBenefit.keys().next().value;
+      state.noBenefit.delete(oldest);
+      if (state.regime) delete state.regime[oldest];
+    }
+  }
+  isNoBenefit(key, request, code) {
     const state = this.state(key);
-    const fresh = requests.filter(row => !state.noBenefit.has(materialKey(row)));
+    const outcome = state.noBenefit.get(materialKey(request));
+    if (!outcome) return false;
+    if (code !== undefined && outcome.code !== code) return false;
+    if (outcome.code === 'CONTEXT_FIXED_BUDGET_LIMITED' && request.condition !== undefined) {
+      const recorded = state.regime ? state.regime[materialKey(request)] : undefined;
+      if (recorded !== undefined && recorded !== request.condition) return false;
+    }
+    return true;
+  }
+  rememberNoBenefit(key, requests, code = 'CONTEXT_NO_NET_SHRINK') {
+    const state = this.state(key);
+    // Re-record when this pass reaches a different reason for the same material, or
+    // when a budget-limited verdict now describes a different regime. Everything
+    // else is idempotent, so a steady state yields one diagnostic, not one a step.
+    const fresh = requests.filter(row => {
+      const previous = state.noBenefit.get(materialKey(row));
+      if (!previous) return true;
+      // Only a budget-limited verdict is re-askable, and only when the recorded
+      // regime differs. Anything else keeps the original "already known" contract,
+      // so a different earlier code does not turn into a fresh diagnostic.
+      if (code !== 'CONTEXT_FIXED_BUDGET_LIMITED' || row.condition === undefined) return false;
+      if (previous.code !== code) return true;
+      return (state.regime ? state.regime[materialKey(row)] : undefined) !== row.condition;
+    });
     if (!fresh.length) return;
     // Selection already measured these exact originals with native framing.
     // Keep one diagnostic for the batch, not a fictitious native transaction.
-    const receipt = { ...fresh[0], id: randomUUID(), at: new Date().toISOString(),
-      status: 'no-benefit', trigger: 'selection', code: 'CONTEXT_NO_NET_SHRINK', count: fresh.length };
-    for (const row of fresh) state.noBenefit.set(materialKey(row), {
-      id: receipt.id, at: receipt.at, status: receipt.status, code: receipt.code });
-    while (state.noBenefit.size > 256) state.noBenefit.delete(state.noBenefit.keys().next().value);
+    // The regime stays on the memo entry and off the receipt: the receipt shape is
+    // part of what operators and tests already read.
+    const head = { ...fresh[0] };
+    delete head.condition;
+    const receipt = { ...head, id: randomUUID(), at: new Date().toISOString(),
+      status: 'no-benefit', trigger: 'selection', code, count: fresh.length };
+    for (const row of fresh) {
+      state.noBenefit.set(materialKey(row), { id: receipt.id, at: receipt.at, status: receipt.status, code });
+      if (code === 'CONTEXT_FIXED_BUDGET_LIMITED' && row.condition !== undefined) {
+        state.regime = state.regime || {}; state.regime[materialKey(row)] = row.condition;
+      }
+    }
+    this.trimVerdicts(state);
     this.receipt(state, receipt);
   }
   observeRoute(key, retryKey) {
@@ -99,7 +152,7 @@ export class ContextScheduler {
     }
     const same = lane?.receipts.findLast(row => row.candidateId === request.candidateId && row.epoch === request.epoch && (row.retryGeneration ?? 0) === lane.retryGeneration
       && ['committed', 'no-benefit', 'circuit-open', 'stale-candidate'].includes(row.status));
-    if (same) return { ...same, duplicate: true };
+    if (same && (same.code !== 'CONTEXT_FIXED_BUDGET_LIMITED' || this.isNoBenefit(key,request))) return { ...same, duplicate: true };
     if (state.pending || state.running) return { status: 'busy', requestId: state.pending?.id ?? state.running.id };
     const row = { ...request, retryGeneration: lane?.retryGeneration ?? 0, id: randomUUID(), status: 'queued', at: new Date().toISOString() };
     state.pending = row; return this.receipt(state, row);
@@ -129,7 +182,7 @@ export class ContextScheduler {
       failures: 0, lastAt: 0, lastSurface: null, retryGeneration: 0, recoveryProbes: 0, key }) : session;
     if(!local && session.recoveryUnavailable) return this.receipt(state,{...request,status:'circuit-open',code:'CONTEXT_RECOVERY_UNAVAILABLE'});
     const noBenefit = state.noBenefit.get(materialKey(request));
-    if (noBenefit) return { ...request, ...noBenefit, duplicate: true };
+    if (noBenefit && this.isNoBenefit(key,request)) return { ...request, ...noBenefit, duplicate: true };
     // Recovery is evaluated before terminal-receipt deduplication. A growing tail
     // does not grant endless retries for the same oldest slice.
     if (!local) this.observeRoute(key, request.retryKey);
@@ -141,7 +194,7 @@ export class ContextScheduler {
       state.recoveryProbes++; state.retryGeneration++; state.failures = this.maxFailures - 1;
     }
     const finished = state.receipts.find(row => row.candidateId === request.candidateId && row.epoch === request.epoch && (row.retryGeneration ?? 0) === state.retryGeneration && ['committed', 'no-benefit', 'circuit-open', 'stale-candidate'].includes(row.status));
-    if (finished) {
+    if (finished && (finished.code !== 'CONTEXT_FIXED_BUDGET_LIMITED' || this.isNoBenefit(key,request))) {
       if (finished.status === 'circuit-open' && wasPending && transient && state.recoveryProbes < 2) session.pending = request;
       return { ...finished, duplicate: true };
     }
@@ -182,7 +235,7 @@ export class ContextScheduler {
         // segments immediately.
         if (result?.status === 'preparing' && result.deferred === true) {
           deferred = true;
-          if (wasPending) session.pending = request;
+          if (wasPending || result.resume === true) session.pending = request;
           return this.receipt(state, { ...row, ...result });
         }
         if (result?.status === 'preparing') session.pending = { ...row, status: 'queued' };
@@ -222,3 +275,5 @@ export class ContextScheduler {
     }
   }
 }
+
+

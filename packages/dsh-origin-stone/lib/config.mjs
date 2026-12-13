@@ -1,8 +1,8 @@
 import Schema from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { CONTEXT_PRESETS, FEATURE_DEFAULTS } from './feature-defaults.mjs'
-export { CONTEXT_PRESETS } from './feature-defaults.mjs'
+import { CONTEXT_PRESETS, CONTEXT_TIERS, CONTEXT_WORKING_LIMIT_MAX, FEATURE_DEFAULTS, PAID_SUMMARY_MODES } from './feature-defaults.mjs'
+export { CONTEXT_PRESETS, CONTEXT_TIERS } from './feature-defaults.mjs'
 
 /**
  * Named context-maintenance tiers.
@@ -37,6 +37,16 @@ export const Config = Schema.object({
   observeRequestPrefixes: Schema.boolean().default(FEATURE_DEFAULTS.observeRequestPrefixes),
   privacyVaultEnabled: Schema.boolean().default(FEATURE_DEFAULTS.privacyVaultEnabled),
   contextPreset: Schema.union(Object.keys(CONTEXT_PRESETS)).default('cache-first'),
+  // The owner-facing maintenance tier. It bundles the watermarks below; the settings
+  // page writes the bundle into the vault so the choice is self-contained.
+  contextTier: Schema.union(Object.keys(CONTEXT_TIERS)).default(FEATURE_DEFAULTS.contextTier),
+  // Tier-owned keys carry NO schema default on purpose. A host resolves the schema
+  // before `apply()` runs, so a key with a `.default()` arrives indistinguishable from
+  // one the owner typed, and the tier bundle could never override it. Leaving them
+  // unset makes "absent" mean "the tier decides", while an explicit value — including
+  // one that happens to equal a packaged default — is always honoured. `resolveConfig`
+  // fills every one of them from the tier, so they are never absent downstream.
+  contextPaidSummary: Schema.union(PAID_SUMMARY_MODES),
   contextThresholdRatio: Schema.number().min(0.3).max(0.95), // 留空跟随 contextPreset,
   contextGrowthTokens: Schema.natural().min(1024).max(1000000), // 留空跟随档位,
   contextFallbackTokens: Schema.natural().min(1024).max(2000000), // 留空跟随档位,
@@ -44,10 +54,13 @@ export const Config = Schema.object({
   contextSliceTokens: Schema.natural().min(1024).max(128000), // 留空跟随档位,
   contextNudgeIntervalSteps: Schema.natural().min(1).max(100), // 留空跟随档位,
   contextNewMaterialTokens: Schema.natural().max(32768).default(FEATURE_DEFAULTS.contextNewMaterialTokens),
-  contextWorkingLimitTokens: Schema.natural().min(4096).max(FEATURE_DEFAULTS.contextWorkingLimitTokens).default(FEATURE_DEFAULTS.contextWorkingLimitTokens),
-  contextQualityCapTokens: Schema.natural().max(2000000).default(FEATURE_DEFAULTS.contextQualityCapTokens),
+  contextWorkingLimitTokens: Schema.natural().min(4096).max(CONTEXT_WORKING_LIMIT_MAX),
+  contextTriggerTokens: Schema.natural().max(CONTEXT_WORKING_LIMIT_MAX),
+  contextTargetTokens: Schema.natural().max(CONTEXT_WORKING_LIMIT_MAX),
+  contextHardWatermarkTokens: Schema.natural().max(CONTEXT_WORKING_LIMIT_MAX),
+  contextQualityCapTokens: Schema.natural().max(2000000),
   contextBurstProtection: Schema.boolean().default(FEATURE_DEFAULTS.contextBurstProtection),
-  contextSummaryTokens: Schema.natural().min(256).max(8192).default(FEATURE_DEFAULTS.contextSummaryTokens),
+  contextSummaryTokens: Schema.natural().min(256).max(8192),
   contextChunkTokens: Schema.natural().min(1024).max(32768).default(FEATURE_DEFAULTS.contextChunkTokens),
   contextMaxSummaryCalls: Schema.natural().min(1).max(32).default(FEATURE_DEFAULTS.contextMaxSummaryCalls),
   contextRetainMessages: Schema.natural().min(1).max(32), // 留空跟随档位,
@@ -63,7 +76,7 @@ export const Config = Schema.object({
   contextCooldownMs: Schema.natural().max(300000).default(FEATURE_DEFAULTS.contextCooldownMs),
   contextMaxFailures: Schema.natural().min(1).max(10).default(FEATURE_DEFAULTS.contextMaxFailures),
   contextMinShrinkTokens: Schema.natural().max(8192).default(FEATURE_DEFAULTS.contextMinShrinkTokens),
-  contextWarmPaybackRequests: Schema.natural().min(1).max(200).default(FEATURE_DEFAULTS.contextWarmPaybackRequests),
+  contextWarmPaybackRequests: Schema.natural().min(1).max(200),
   // Share of the surface a commit must shed to pay for the prefix re-cache it
   // forces. Calibrated on the real ledger: replaying all 3,552 historical
   // commits against the requests each one actually caused gives net -274.7M
@@ -71,7 +84,8 @@ export const Config = Schema.object({
   // it. The default stays at the contractual 10%; a profile may lower it.
   contextShrinkRatio: Schema.number().min(0).max(.5).default(FEATURE_DEFAULTS.contextShrinkRatio),
   contextWorksetMessages: Schema.natural().max(16), // 留空跟随档位,
-  contextReadTokens: Schema.natural().min(512).max(16000).default(FEATURE_DEFAULTS.contextReadTokens),
+  contextReadTokens: Schema.natural().min(512).max(16000),
+  contextToolCardTokens: Schema.natural().min(256).max(8192),
   contextCollaboration: Schema.union(['off', 'observe', 'suggest', 'apply']).default('off'),
   contextCollaborationCandidates: Schema.natural().min(1).max(3).default(3),
   contextCandidateTtlMs: Schema.natural().min(1000).max(300000).default(FEATURE_DEFAULTS.contextCandidateTtlMs),
@@ -145,11 +159,14 @@ export function resolveConfig(input = {}) {
   const preset = input.contextPreset ?? 'cache-first'
   const tier = CONTEXT_PRESETS[preset]
   if (!tier) throw new TypeError(`源石：未知的上下文档位 ${preset}（可选 ${Object.keys(CONTEXT_PRESETS).join(' / ')}）`)
+  // The maintenance tier is a second, independent bundle: the preset above owns the
+  // byte-valued slice controls, the tier owns the adaptive watermarks.
+  const maintenanceTier = CONTEXT_TIERS[input.contextTier ?? FEATURE_DEFAULTS.contextTier]
+  if (!maintenanceTier) throw new TypeError(`源石：未知的维护档位 ${input.contextTier}（可选 ${Object.keys(CONTEXT_TIERS).join(' / ')}）`)
   // Explicit keys win over the tier so a single value can be tuned without leaving it.
-  // Tier-owned keys carry no schema default: the settings form leaves them empty, which
-  // keeps the tier in charge. An explicit number (even 0) always overrides the tier.
+  // Tier-owned keys have no schema default, so "absent" really does mean "not chosen".
   const explicit = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined))
-  const merged = { ...tier, ...explicit }
+  const merged = { ...tier, ...maintenanceTier, ...explicit }
   // The tier's rearm window is scaled to the tier's own fallback budget. When a caller only
   // narrows the fallback (tests, small windows), keep the hysteresis proportional instead of
   // demanding more new material than the budget allows; an explicit rearm always wins.

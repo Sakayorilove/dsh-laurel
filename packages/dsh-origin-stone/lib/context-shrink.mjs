@@ -4,7 +4,7 @@ import basicPackage from '@deepseek-ai/dsh-compaction-basic/package.json' with {
 // Keep this narrow adapter versioned and verify its price against real native
 // transactions. Never compare storage byte bounds with the host's route tokens.
 const PREAMBLE = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.';
-const verifiedFramingVersions = new Set(['0.2.2-rc.3', '0.2.2-rc.5']);
+const verifiedFramingVersions = new Set(['0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1']);
 
 export function compressionShrink(session, seqs, body, meter, minimum = 0, measuredNodes) {
   if (!verifiedFramingVersions.has(basicPackage.version) || typeof meter?.measure !== 'function' || typeof meter?.estimateMessage !== 'function') return null;

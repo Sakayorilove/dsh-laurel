@@ -14,9 +14,10 @@ import { createRequire } from 'node:module';
 import { observedHostIdentity } from './host-identity.mjs';
 
 /** Declared compatibility corridor for the DSH host. */
+const DESKTOP_RC = '0.3.0-rc.1';
 export const HOST_CORRIDOR = Object.freeze({
   /** The published claim. Mirrored verbatim in package.json. */
-  range: '^0.2.2-rc.5',
+  range: `^0.2.2-rc.5 || ${DESKTOP_RC}`,
   /** Executable form of `range`: the declared line, at or above this floor, with
    *  prereleases admitted only inside the floor's own patch tuple — plain npm
    *  caret semantics for a prerelease-floored caret range. */
@@ -30,6 +31,7 @@ export const HOST_CORRIDOR = Object.freeze({
 export const AUDITED_HOST_VERSIONS = Object.freeze({
   '0.2.2-rc.5': 'native compaction ownership plus the regression suites named in the 0.7.0-alpha.16 changelog, on this build\'s development host',
   '0.2.2-rc.3': 'native automatic-compaction adapter identity only (inherited audit)',
+  [DESKTOP_RC]: 'Windows Desktop installation, Web mount, tool turn, scoped compaction ownership and checkpoint framing',
 });
 
 /** Host releases whose host internals this build may suppress. Kept in this
@@ -100,9 +102,13 @@ export function corridorVerdict(value) {
   const version = parseHostVersion(value);
   if (!version) return { state: 'unknown', admitted: false, reason: value === undefined || value === null || value === ''
     ? 'the running DSH host release could not be observed' : `the observed host release ${JSON.stringify(String(value))} is not a parsable version` };
+  const canonical = canonicalHostVersion(value);
+  if (canonical === DESKTOP_RC) return AUDITED_HOST_VERSIONS[canonical]
+    ? { state: 'verified', admitted: true, reason: null }
+    : { state: 'unaudited', admitted: true, reason: `no verification evidence is recorded for host ${canonical}` };
   const { major, minor } = HOST_CORRIDOR.line;
   if (version.major !== major || version.minor !== minor) return { state: 'unsupported', admitted: false,
-    reason: `host ${canonicalHostVersion(value)} is outside the admitted ${major}.${minor} line of ${HOST_CORRIDOR.range}` };
+    reason: `host ${canonical} is outside ${HOST_CORRIDOR.range}` };
   const floor = parseHostVersion(HOST_CORRIDOR.floor);
   const order = compareHostVersions(version, floor);
   if (order < 0) return { state: 'unsupported', admitted: false,
@@ -110,7 +116,6 @@ export function corridorVerdict(value) {
   if (version.prerelease.length && (version.major !== floor.major || version.minor !== floor.minor || version.patch !== floor.patch))
     return { state: 'unsupported', admitted: false,
       reason: `the prerelease ${canonicalHostVersion(value)} is not admitted by ${HOST_CORRIDOR.range}, which only admits prereleases of ${HOST_CORRIDOR.floor}` };
-  const canonical = canonicalHostVersion(value);
   return AUDITED_HOST_VERSIONS[canonical]
     ? { state: 'verified', admitted: true, reason: null }
     : { state: 'unaudited', admitted: true, reason: `no verification evidence is recorded for host ${canonical}` };

@@ -1,6 +1,6 @@
 {
   "name": "dsh-origin-stone",
-  "version": "0.7.0-r.32",
+  "version": "0.7.0-r.59",
   "description": "源石：有依据的经历、任务接续与可修订经验。保存来源、接续当前任务、管理可修订的认识与方法。",
   "license": "MIT",
   "type": "module",
@@ -34,7 +34,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": "^0.2.2-rc.5"
+    "dsh": "^0.2.2-rc.5 || 0.3.0-rc.1"
   },
   "dsh": {
     "client": {

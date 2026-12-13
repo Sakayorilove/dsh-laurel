@@ -3,21 +3,30 @@ export const CACHE_TARGET = 0.95;
 export const CACHE_FLOOR = 0.90;
 const CACHE_SAMPLE_TTL_MS = 120000;
 
-/** One upcoming request earns savings. Future tool steps and auxiliary cache hits earn no credit. */
+/** One rewrite keeps paying until the next one. `window` is how many further requests
+ *  the caller is willing to credit with the shave; the default 1 preserves the old
+ *  single-request reading for callers that have not measured their own rewrite window.
+ *  Auxiliary cache hits still earn no credit. */
 export function maintenancePayback({ before, saved, currentRate, projectedRate, price, auxiliaryPrice,
-  summaryInput, summaryOutput, readbackInput, cold = false }) {
+  summaryInput, summaryOutput, readbackInput, cold = false, window = 1 }) {
   const rates = [currentRate, projectedRate];
   const prices = [price, auxiliaryPrice];
   if (![before, saved, summaryInput, summaryOutput, readbackInput].every(count) || saved > before
+    || !Number.isFinite(window) || window < 1
     || !rates.every(rate => Number.isFinite(rate) && rate >= 0 && rate <= 1)
     || !prices.every(row => row?.billingMode === 'metered' && row.fxCny > 0 && Number.isFinite(row.fxCny)
       && ['input', 'cacheRead', 'cacheWrite', 'output'].every(key => Number.isFinite(row[key]) && row[key] >= 0)))
     return { allowed: false, reason: 'summary-payback-unverified' };
   const main = Math.max(price.input, price.cacheWrite);
-  const lostHits = Math.max(0, Math.ceil(before * currentRate - (before - saved) * projectedRate));
+  const retained = Math.max(0, before - saved);
+  // Only the RETAINED surface can lose a hit. What a commit removes is never sent
+  // again, so it cannot be re-read at the miss price; charging it as a lost hit made a
+  // deep compaction that sheds most of the surface price identically to a 256-token
+  // shave, and no shave could ever clear it at a 50:1 miss/hit ratio.
+  const lostHits = Math.max(0, Math.min(Math.ceil(before * currentRate - retained * projectedRate), retained));
   const avoidedInputPrice = cold ? Math.min(price.input, price.cacheWrite)
     : Math.min(price.input, price.cacheRead, price.cacheWrite);
-  const savings = saved * avoidedInputPrice * price.fxCny;
+  const savings = saved * avoidedInputPrice * price.fxCny * window;
   const coldAndReadback = (lostHits * Math.max(0, main - price.cacheRead) + readbackInput * main) * price.fxCny;
   const summary = (summaryInput * Math.max(auxiliaryPrice.input, auxiliaryPrice.cacheWrite)
     + summaryOutput * auxiliaryPrice.output) * auxiliaryPrice.fxCny;
