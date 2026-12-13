@@ -156,6 +156,21 @@
       "defaultOn": false,
       "releases": [
         {
+          "version": "0.7.0-r.59",
+          "url": "https://github.com/Sakayorilove/dsh-laurel/releases/download/os-r59-20261213/origin-stone-0.7.0-r.59.lmod",
+          "sha256": "eba567bea754a5fb0499c4f52a71c30515a7d5972d3923638e0f1bda6ac10979",
+          "bytes": 1196872,
+          "hostVersions": [
+            "0.2.2-rc.5",
+            "0.3.0-rc.1"
+          ],
+          "centerApi": 1,
+          "dataSchema": 1,
+          "dependencies": [],
+          "published": true,
+          "notes": ""
+        },
+        {
           "version": "0.7.0-r.32",
           "sha256": "59f6f50895f70d817d34d526047ac1bb992f1482b5ddbdeba5c5bd756af65ef5",
           "bytes": 1131384,
