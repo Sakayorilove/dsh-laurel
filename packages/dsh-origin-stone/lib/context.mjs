@@ -356,6 +356,9 @@ export class ContextService {
 
   /** Validate the exact pre-summary source snapshot before any native surface switch. */
   validateCheckpoint(args, access) {
+    return this.store._snapshot(() => this._checkSources(args, access));
+  }
+  _checkSources(args, access) {
     args.signal?.throwIfAborted();
     if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > 1000) throw new Error('Checkpoint requires explicit coverage IDs (1..1000)');
     if (args.expectedCoverage) {
@@ -390,11 +393,11 @@ export class ContextService {
     if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > 1000) throw new Error('Checkpoint requires explicit coverage IDs (1..1000)');
     if (typeof args.summary !== 'string' || !args.summary.trim()) throw new Error('Checkpoint requires a structured summary');
     const generation = nonnegative(args.generation, 'generation', 0);
-    const items = [...new Set(args.ids)].map(id => {
+    const items = this.store._snapshot(() => [...new Set(args.ids)].map(id => {
       const item = this.store.read(id, access);
       if (!item || item.record.status === 'deleted' || item.record.status === 'revoked') throw new Error(`Unreadable checkpoint source ${id}`);
       return item;
-    });
+    }));
     const covered = new Set(items.map(item => item.record.id));
     const mandatory = args.mandatoryIds ?? [];
     if (!Array.isArray(mandatory) || mandatory.some(id => !covered.has(id))) throw new Error('Checkpoint omits a mandatory source');

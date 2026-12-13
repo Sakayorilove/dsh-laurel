@@ -1,11 +1,45 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { estimateTokens } from './context.mjs';
 import { planFold as planFoldPolicy, planCardFolds, renderFoldCard, resolveV2, residencyOf } from './context-v2.mjs';
 import { commandExit } from './working-context.mjs';
 import { boundedToolCard, BOUNDED_CARD_MARKER } from './bounded-tools.mjs';
+import { normalizeEvent, visibleText, PACKAGE as CONTEXT_PACKAGE, PLUGIN as CONTEXT_PLUGIN } from './adapter.mjs';
 
 /** A prepared block may still be committed by `reconcile`; only a stale one is unrecoverable. */
 const PREPARED_GRACE_MS = 10 * 60 * 1000;
+
+/** Bounds for rebuilding a fork checkpoint's own originals. A checkpoint that
+ *  shadows more than this is left exactly as the host wrote it: the plugin does
+ *  not claim coverage it has not archived, and it does not spend an unbounded
+ *  foreground page on someone else's log. */
+export const INHERIT_MAX_EVENTS = 1024;
+export const INHERIT_MAX_BYTES = 32 * 1024 * 1024;
+/** How much one foreground pass may archive. A pass never costs more than this,
+ *  and the next safe step continues from the durable records it left behind. */
+export const INHERIT_PAGE_EVENTS = 128;
+export const INHERIT_PAGE_BYTES = 6 * 1024 * 1024;
+
+/** Log event types this plugin is willing to reproduce as the model-visible original. */
+const VISIBLE_EVENT_TYPES = new Set(['user/message', 'assistant/message', 'tool/call', 'tool/result']);
+
+/** Provenance kinds that may be read back as an original.
+ *
+ *  `host-visible-event` is an event this session saw on its own surface.
+ *  `fork-inherited-event` is an event this session inherited from a host fork
+ *  checkpoint and archived itself, under the checkpoint that vouches for it.
+ *  `host-history-import` is a row another maintenance pass copied from a different
+ *  session's log; it is *not* this session's own surface and is therefore never a
+ *  readable original here — importing more rows must not widen what the model can
+ *  quote back as this conversation.
+ */
+const READABLE_SOURCE_KINDS = new Set(['host-visible-event', 'fork-inherited-event']);
+
+const readableKind = metadata => READABLE_SOURCE_KINDS.has(metadata?.sourceKind);
+
+/** Appended to a tool-bearing summary so the model knows the exact originals are
+ * readable by block ID. Shared with fork validation: the host's native summary
+ * carries the text before this hint, while the card carries it after. */
+export const ARCHIVE_HINT = '\nExact tool results remain archived. Use dsh_origin_stone context_read with a case-sensitive literal query to find the earliest matching tool result in this session, or add this block ID to narrow the search. Do not rerun tools to recover output.';
 
 // The placeholder has the exact length of the UUID allocated by stage(), so
 // shrink preflight prices the final block without persisting an unused record.
@@ -45,7 +79,8 @@ export class ContextBlocks {
         originalSeqs: args.originalSeqs, generation: args.generation, throughSeq: args.throughSeq, mandatoryIds: summary.mandatoryIds,
         unknownOperations: summary.unknownOperations, structuralValidated: true, semanticVerified: false } }, access);
   }
-  validate(id, access, epoch, committed = true, read = id => this.store.read(id, access)) {
+  validate(id, access, epoch, committed = true, read) {
+    if (!read) return this.store._withEvidenceReader(access, reader => this.validate(id, access, epoch, committed, reader));
     const item = read(id);
     if (!item || item.record.metadata?.view !== 'context-block' || item.record.scope.session !== access.session) throw new Error('Block unavailable in this session');
     const { record } = item, meta = record.metadata;
@@ -173,21 +208,339 @@ export class ContextBlocks {
       const id = blockCardId(event);
       if (id) cards.push({ event, id });
     }
+    this.retainedInherited = [];
     if (!cards.length) return [];
-    return this.store._withEvidenceReader(access, read =>
-      cards.map(({ event, id }) => this.validateSurfaceCard(event, id, access, epoch, read)));
+    const cut = this.inheritedCut(session);
+    return this.store._withEvidenceReader(access, read => {
+      const items = [];
+      for (const { event, id } of cards) {
+        try { items.push(this.validateSurfaceCard(event, id, access, epoch, read)); }
+        catch (error) {
+          // A host fork hands over a card whose derived record this session may not
+          // have written yet. Three cases are genuinely different and the vault —
+          // not this pass's memory — decides which one it is:
+          //
+          //   unbound  the checkpoint's originals were never archived here. Keep the
+          //            host's card exactly as written and say why it cannot resolve.
+          //   pending  a rebuild was attempted in this pass and hit a real limit.
+          //            Keep it for the next pass instead of throwing away a summary.
+          //   orphaned the originals WERE archived and the binding is gone, so the
+          //            card no longer describes anything true. Withdraw it.
+          //
+          // That last case is the one a fork plus revocation must never get wrong:
+          // "not read yet" and "no longer true" cannot share an answer.
+          if (this.inheritedCheckpoint(session, event, cut, id)) {
+            const binding = this.inheritBinding(session, event, cut, id, access);
+            if (binding !== 'orphaned') {
+              const pending = this.bindPending?.find(row => row.id === id);
+              this.retainedInherited.push({ id, seq: event.seq, binding, reason: pending?.reason ?? error.message });
+              continue;
+            }
+          }
+          throw error;
+        }
+      }
+      return items;
+    });
+  }
+  /** Inclusive end of the host-copied prefix of a fork; null for an ordinary session. */
+  inheritedCut(session) {
+    if (session?.header?.isSeeded !== true) return null;
+    let cut = null;
+    for (let seq = 0; seq < session.seq; seq++) {
+      const event = session.eventAt(seq);
+      if (event?.type === 'session/end-seed' && event.data?.inherited === true) cut = seq;
+    }
+    return cut;
+  }
+  /** The card and its native compaction summary are both inside the inherited
+   * prefix. The host may re-wrap the card in its own checkpoint text, so exact
+   * text equality is not available; the trusted match is the compaction identity
+   * plus the plugin block id appearing in that same native summary. */
+  inheritedCheckpoint(session, event, cut, id) {
+    if (cut === null || event.seq > cut || event.type !== 'user/message'
+      || event.data.source?.kind !== 'compact-checkpoint') return false;
+    const compactionId = event.data.source.compactionId;
+    for (let seq = 0; seq <= cut; seq++) {
+      const row = session.eventAt(seq);
+      if (row?.type !== 'compaction/summary' || row.data.compactionId !== compactionId) continue;
+      return (row.data.summary ?? []).some(block => block.type === 'text' && typeof block.text === 'string' && block.text.includes(id));
+    }
+    return false;
   }
   validateSurfaceCard(event, id, access, epoch, read) {
-    const item = this.validate(id, access, epoch, false, read);
+    const item = this.validate(this.localCardId(id, access, read) ?? id, access, epoch, false, read);
     const meta = item.record.metadata;
     // A fold writes its verified parent card last, after replacing every other
     // seat. Only metadata settlement remains if that last database write fails.
     const recoverable = meta.state === 'prepared' && meta.provenance === 'deterministic-fold-pointer';
+    const seat = this.cardSeat(event, id);
     if (!(meta.state === 'committed' || recoverable) || meta.compactionId !== event.data.source.compactionId
-      || !event.data.content.some(block => block.type === 'text' && block.text === item.record.body)) {
+      || seat !== item.record.body) {
       throw new Error('Native block was changed by another writer or is not ready');
     }
     return item;
+  }
+  /** The exact block body a card carries.
+   *
+   *  A card this plugin wrote holds the body and nothing else. A card the *host*
+   *  copied into a fork wraps that same body in its own preamble and trailing
+   *  note, so equality on the whole message would reject a checkpoint that is in
+   *  fact unchanged. Both cases are decided by one structural parse — exactly one
+   *  opening tag for this id, its matching closing tag, and the span between them
+   *  compared byte for byte with the stored body — never by substring search. */
+  cardSeat(event, id) {
+    const text = event?.data?.content?.filter(block => block.type === 'text').map(block => block.text).join('\n');
+    if (typeof text !== 'string') return null;
+    const open = `<origin-stone-block id="${id}">`;
+    const at = text.indexOf(open);
+    if (at < 0 || text.indexOf(open, at + open.length) >= 0) return null;
+    const close = '</origin-stone-block>';
+    const end = text.indexOf(close, at + open.length);
+    if (end < 0 || text.indexOf(close, end + close.length) >= 0) return null;
+    return text.slice(at, end + close.length);
+  }
+  /** The compaction summary the host copied with this card, inside the inherited prefix. */
+  inheritedSummary(session, event, cut) {
+    if (cut === null || event?.seq > cut || event.type !== 'user/message'
+      || event.data.source?.kind !== 'compact-checkpoint') return null;
+    const compactionId = event.data.source.compactionId;
+    for (let seq = 0; seq <= cut; seq++) {
+      const row = session.eventAt(seq);
+      if (row?.type === 'compaction/summary' && row.data.compactionId === compactionId) return row.data;
+    }
+    return null;
+  }
+  /** The exact ordered source identity a checkpoint vouches for.
+   *
+   *  The host records, per summary, the surface sequence it replaced. That list is
+   *  the authority: it is not reconstructed from text and it is not widened to a
+   *  range. A nested plugin card inside the list is expanded through its own
+   *  summary so the identity always ends at real log events. Anything outside the
+   *  inherited boundary, repeated, or unreadable makes the whole list unusable
+   *  instead of yielding a partial one that would certify a truncated block. */
+  inheritedSources(session, cut, summary) {
+    const maxBytes = this.engine.config.archiveMaxBytes ?? this.engine.config.maxEventBytes;
+    const rows = [];
+    const skipped = { empty: 0, plugin: 0, host: 0 };
+    const seen = new Set();
+    const nested = compactionId => {
+      for (let seq = 0; seq <= cut; seq++) {
+        const row = session.eventAt(seq);
+        if (row?.type === 'compaction/summary' && row.data.compactionId === compactionId) return row.data;
+      }
+      return null;
+    };
+    const walk = data => {
+      for (const seq of data?.shadowedSeqs ?? []) {
+        if (!Number.isSafeInteger(seq) || seq < 0 || seq > cut) return null;
+        if (seen.has(seq)) continue;
+        seen.add(seq);
+        const event = session.eventAt(seq);
+        if (!event) return null;
+        const id = blockCardId(event);
+        const inner = id && event.data?.source?.kind === 'compact-checkpoint' ? nested(event.data.source.compactionId) : null;
+        if (inner) { if (!walk(inner)) return null; continue; }
+        // Host bookkeeping that this plugin never reproduces as an original.
+        if (!VISIBLE_EVENT_TYPES.has(event.type)) { skipped.host++; continue; }
+        const message = event.type === 'user/message' ? event.data : event.data?.message;
+        const source = message?.source;
+        if (source?.plugin === CONTEXT_PACKAGE || source?.kind === CONTEXT_PACKAGE || source?.kind === CONTEXT_PLUGIN) {
+          skipped.plugin++; continue;
+        }
+        // An event with no model-visible text has nothing to reproduce. That is not
+        // the same as an event whose text this plugin refuses to store: the first
+        // is absent, the second would make the block uncertifiable.
+        const hasText = event.type === 'tool/call' ? true : Boolean(visibleText(message?.content)?.trim());
+        if (!hasText) { skipped.empty++; continue; }
+        const row = normalizeEvent(session, event, maxBytes);
+        if (!row) return null;
+        if (row.omitted) return null;
+        rows.push(row);
+      }
+      return rows;
+    };
+    const out = walk(summary);
+    return out ? { rows: out, skipped } : null;
+  }
+  /** Exact ordered log sequences a checkpoint vouches for, with nested cards expanded.
+   *  Structural only: no text is normalized, so this is also usable to tell "nothing
+   *  archived yet" from "archived once and no longer valid". */
+  inheritedEventSeqs(session, cut, summary) {
+    const out = [];
+    const seen = new Set();
+    const nested = compactionId => {
+      for (let seq = 0; seq <= cut; seq++) {
+        const row = session.eventAt(seq);
+        if (row?.type === 'compaction/summary' && row.data.compactionId === compactionId) return row.data;
+      }
+      return null;
+    };
+    const walk = data => {
+      for (const seq of data?.shadowedSeqs ?? []) {
+        if (!Number.isSafeInteger(seq) || seq < 0 || seq > cut) return null;
+        if (seen.has(seq)) continue;
+        seen.add(seq);
+        const event = session.eventAt(seq);
+        if (!event) return null;
+        const id = blockCardId(event);
+        const inner = id && event.data?.source?.kind === 'compact-checkpoint' ? nested(event.data.source.compactionId) : null;
+        if (inner) { if (!walk(inner)) return null; continue; }
+        if (VISIBLE_EVENT_TYPES.has(event.type)) out.push(seq);
+      }
+      return out;
+    };
+    return walk(summary);
+  }
+  /** What this session's own vault says about a card, decided only from durable
+   *  evidence — never from a cache of what the last pass happened to do.
+   *
+   *  `bound`    — the session owns a record for it and it satisfies the checkpoint.
+   *  `pending`  — a rebuild was attempted in this pass and could not finish.
+   *  `orphaned` — this session archived the checkpoint's originals before, so a
+   *               binding did exist; its absence now means the record was erased or
+   *               invalidated. The host's card must not keep pretending to be true.
+   *  `unbound`  — nothing of this checkpoint has ever been archived here.
+   */
+  inheritBinding(session, event, cut, id, access) {
+    if (this.localCardId(id, access)) return 'bound';
+    // Durable evidence first. If this session has archived any original the
+    // checkpoint vouches for, a binding *did* exist here, whatever a retry in this
+    // pass then ran into. That ordering is what keeps a revoked source from being
+    // downgraded to "not read yet" merely because the rebuild also failed.
+    const summary = this.inheritedSummary(session, event, cut);
+    const seqs = summary ? this.inheritedEventSeqs(session, cut, summary) : null;
+    if (seqs && seqs.length) {
+      const archived = seqs.some(seq => this.store._raw(this.engine.captureId({ id: `${session.id}:${seq}` }, access)));
+      if (archived) return 'orphaned';
+    }
+    if (this.bindPending?.some(row => row.id === id)) return 'pending';
+    return 'unbound';
+  }
+  /** The record this session owns for a card.
+   *
+   *  Normally that is the card's own id. A fork can hand this session a card whose
+   *  id is already taken by the parent's record in the same library — the parent is
+   *  frequently the same profile, hence the same vault. The child then writes its
+   *  own binding under an id derived from (this session, card), so it neither reads
+   *  nor overwrites the parent's row: no parent scope is opened and no parent
+   *  revision is borrowed. */
+  localCardId(cardId, access, read = id => this.store.read(id, access)) {
+    if (typeof cardId !== 'string' || !cardId) return null;
+    if (read(cardId)) return cardId;
+    const derived = this.derivedCardId(cardId, access);
+    return read(derived) ? derived : null;
+  }
+  derivedCardId(cardId, access) {
+    const hex = createHash('sha256').update(`${access.session}\u0000${cardId}`, 'utf8').digest('hex');
+    return `context-block-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+  }
+  /** Rebuild the missing local binding for every inherited checkpoint card.
+   *
+   *  The binding is a prepared block record that is committed in the same pass and
+   *  is also recoverable by `reconcile` from the host's own summary, so a restart
+   *  re-derives the same identity instead of trusting an in-memory cache. The
+   *  parent library is never opened and the parent scope is never guessed: every
+   *  input comes from the child's own log and every record lands in the child's
+   *  own scope, marked with the checkpoint that vouches for it. */
+  bindInheritedCards(session, access, epoch) {
+    this.bindPending = [];
+    this.boundInherited = [];
+    const cut = this.inheritedCut(session);
+    if (cut === null) return { bound: [], pending: [] };
+    const cards = [];
+    for (const seq of session.surface.nodes) {
+      const event = session.eventAt(seq);
+      const id = blockCardId(event);
+      if (id && event.seq <= cut) cards.push({ event, id });
+    }
+    for (const { event, id } of cards) {
+      if (this.localCardId(id, access)) continue;
+      let outcome;
+      try { outcome = this.bindInheritedCard(session, event, cut, id, access, epoch); }
+      catch (error) { outcome = { state: 'pending', reason: `绑定失败：${error.stack ?? error.message}` }; }
+      if (outcome.state === 'bound') this.boundInherited.push({ id, seq: event.seq });
+      else this.bindPending.push({ id, seq: event.seq, reason: outcome.reason });
+    }
+    return { bound: this.boundInherited, pending: this.bindPending };
+  }
+  bindInheritedCard(session, event, cut, id, access, epoch) {
+    const summary = this.inheritedSummary(session, event, cut);
+    if (!summary) return { state: 'pending', reason: '继承边界内找不到对应的压缩摘要' };
+    const seat = this.cardSeat(event, id);
+    if (!seat) return { state: 'pending', reason: '卡片不包含可解析的块正文' };
+    const text = (summary.summary ?? []).filter(block => block.type === 'text').map(block => block.text).find(body => body === seat);
+    if (!text) return { state: 'pending', reason: '卡片正文与该压缩摘要不一致' };
+    const sources = this.inheritedSources(session, cut, summary);
+    if (!sources) return { state: 'pending', reason: '压缩摘要遮蔽的事件不完整或超出继承边界' };
+    const { rows, skipped } = sources;
+    if (rows.length > INHERIT_MAX_EVENTS) return { state: 'pending', reason: `遮蔽事件 ${rows.length} 条，超过前台归档上限 ${INHERIT_MAX_EVENTS}` };
+    const bytes = rows.reduce((total, row) => total + row.text.length, 0);
+    if (bytes > INHERIT_MAX_BYTES) return { state: 'pending', reason: `遮蔽原文 ${bytes} 字，超过前台归档上限 ${INHERIT_MAX_BYTES}` };
+    // Archive in bounded pages that survive a restart, not one unbounded
+    // foreground transaction. Progress is read back from the vault itself
+    // (`captureId` is deterministic), so nothing here needs an in-memory cursor:
+    // each pass continues exactly where the durable records stop, and the block is
+    // written only once every original it certifies is present and verified.
+    const missing = [];
+    const refs = [];
+    for (const row of rows) {
+      const recordId = this.engine.captureId(row, access);
+      const item = this.store.read(recordId, access);
+      if (item) { refs.push({ id: recordId, version: item.record.version, hash: item.record.hash, status: item.status }); continue; }
+      if (this.store._raw(recordId)) return { state: 'pending', reason: `第 ${row.seq} 条原文已撤回或擦除，继承块不再成立` };
+      missing.push(row);
+    }
+    if (missing.length) {
+      const page = [];
+      let bytes = 0;
+      for (const row of missing) {
+        if (page.length >= INHERIT_PAGE_EVENTS || bytes + row.text.length > INHERIT_PAGE_BYTES) break;
+        page.push(row); bytes += row.text.length;
+      }
+      this.store._transaction(() => {
+        for (const row of page) {
+          const saved = this.engine.archiveInheritedEvent(row, access, id);
+          if (saved?.captured || saved?.reason === 'already-recorded') continue;
+          throw new Error(`第 ${row.seq} 条原文未能完整归档（${saved?.reason ?? 'unknown'}）`);
+        }
+      });
+      if (missing.length > page.length) {
+        return { state: 'pending',
+          reason: `分页归档中：本轮 ${page.length} 条，已完成 ${rows.length - missing.length + page.length}/${rows.length}`,
+          progress: { total: rows.length, archived: rows.length - missing.length + page.length, page: page.length } };
+      }
+      // The page completed the set; read the settled identities straight back.
+      for (const row of page) {
+        const recordId = this.engine.captureId(row, access);
+        const item = this.store.read(recordId, access);
+        if (!item) return { state: 'pending', reason: `第 ${row.seq} 条归档后不可读` };
+        refs.push({ id: recordId, version: item.record.version, hash: item.record.hash, status: item.status });
+      }
+    }
+    const ordered = rows.map(row => refs.find(ref => ref.id === this.engine.captureId(row, access)));
+    if (ordered.some(ref => !ref)) return { state: 'pending', reason: '覆盖身份与日志顺序不一致' };
+    refs.length = 0;
+    refs.push(...ordered);
+    const throughSeq = Math.max(...rows.map(row => row.seq));
+    const recordId = this.derivedCardId(id, access);
+    // One atomic write, already settled: the checkpoint this record describes is
+    // the host's own and is on the surface now, so there is no separate native
+    // commit to wait for. A crash either keeps the whole binding or none of it.
+    this.store.put({ id: recordId, kind: 'STATE', status: 'active', title: 'Context working block', body: text,
+      scope: { level: 'session', session: access.session, ...(access.project ? { project: access.project } : {}), ...(access.workspace ? { workspace: access.workspace } : {}) },
+      // The same evidence links a locally staged block carries: the block is not
+      // "verified" on its own words, it is verified *against* these sources.
+      sources: refs.map(({ id: sourceId, version }) => ({ id: sourceId, version })),
+      dependencies: refs.map(({ id: sourceId, version }) => ({ id: sourceId, version })),
+      metadata: { view: 'context-block', excludedFromIndependentSupport: true, provenance: 'host-fork-inherited-checkpoint',
+        state: 'committed', compactionId: summary.compactionId, contextEpoch: epoch, tier: 1, parentIds: [], retired: false, coverage: refs,
+        inheritedFrom: { compactionId: summary.compactionId, cardSeq: event.seq, inheritedCut: cut },
+        inheritedSkipped: skipped,
+        checkedBy: 'context-inherited-checkpoint-v1', checkedAt: new Date().toISOString(),
+        goal: 'Bounded working context, not semantic certification', steps: [],
+        originalSeqs: summary.shadowedSeqs, generation: 0, throughSeq, structuralValidated: true, semanticVerified: false } }, access);
+    return { state: 'bound' };
   }
   /** Withdraw checkpoint summaries whose block no longer validates.
    *  A source change must stop the stale summary from being sent, but it must not
@@ -195,6 +548,7 @@ export class ContextBlocks {
    *  explicit withdrawal notice removes the old text without reusing changed sources. */
   withdraw(session, access, epoch) {
     const withdrawn = [];
+    const cut = this.inheritedCut(session);
     for (const seq of [...session.surface.nodes]) {
       const event = session.eventAt(seq);
       const id = blockCardId(event);
@@ -202,9 +556,16 @@ export class ContextBlocks {
       let reason;
       try { this.validateSurfaceCard(event, id, access, epoch); continue; }
       catch (error) { reason = error.message; }
+      // Keep a host checkpoint only while this session has nothing of it to be
+      // stale: never archived, or a rebuild that failed for a stated reason in
+      // this same pass. Once the vault shows it archived those originals, the card
+      // is withdrawn — sending it would present facts this session can no longer
+      // substantiate.
+      if (this.inheritedCheckpoint(session, event, cut, id)
+        && this.inheritBinding(session, event, cut, id, access) !== 'orphaned') continue;
       // A prepared block may still be committed by reconcile after a native switch or restart.
       // Only a prepared block that outlived its recovery grace is treated as unrecoverable.
-      const item = this.store.read(id, access);
+      const item = this.store.read(this.localCardId(id, access) ?? id, access);
       if (item?.record?.metadata?.state === 'prepared' && Date.now() - Date.parse(item.record.metadata.checkedAt ?? '') < PREPARED_GRACE_MS) continue;
       const notice = `<origin-stone-recovery block="${id}">先前压缩生成的上下文块已撤回：其来源记录在压缩后被修改、撤回或删除，当前摘要不再可信。为避免继续把已变更或已删除的内容当作上下文，该摘要不再发送。更早的原文仍保存在会话日志中，但当前视图不再展开；需要时请重新整理上下文，或从任务与记忆记录重新获取。技术原因：${reason}</origin-stone-recovery>`;
       try {
@@ -219,7 +580,8 @@ export class ContextBlocks {
   }
   /** Resident blocks in fold order, as the policy layer expects them. */
   residency(access, config = {}, session) {
-    const visible = session ? new Set(session.surface.nodes.map(seq => blockCardId(session.eventAt(seq))).filter(Boolean)) : null;
+    const visible = session ? new Set(session.surface.nodes.map(seq => blockCardId(session.eventAt(seq)))
+      .filter(Boolean).flatMap(id => [id, this.derivedCardId(id, access)])) : null;
     const rows = this.list(access, 1000).filter(item => item.record.metadata.state === 'committed' && item.record.metadata.retired !== true)
       .filter(item => !visible || visible.has(item.record.id))
       .map(item => ({ id: item.record.id, tier: item.record.metadata.tier ?? 1, tokens: estimateTokens(item.record.body),
@@ -553,7 +915,7 @@ export class ContextBlocks {
       const item = this.store.read(args.recordId, access);
       const source = item?.record;
       if (!Number.isSafeInteger(args.version) || item?.status !== 'verified' || source?.status !== 'active'
-        || source.version !== args.version || source.kind !== 'E' || source.metadata.sourceKind !== 'host-visible-event'
+        || source.version !== args.version || source.kind !== 'E' || !readableKind(source.metadata)
         || !(userMessage ? this.isSessionUserOriginal(item, access) : assistantMessage
           ? source.metadata.eventType === 'assistant/message' && source.metadata.actor === 'assistant' && source.metadata.session === access.session
           : source.metadata.eventType === 'tool/result'))
@@ -584,17 +946,27 @@ export class ContextBlocks {
       return this.readCoverage(args, access, coverage, allowance);
     }
     const live = session?.surface.nodes.map(seq => session.eventAt(seq)).find(event => blockCardId(event) === args.blockId);
-    const item = live ? this.validateSurfaceCard(live, args.blockId, access, epoch) : this.validate(args.blockId, access, epoch);
+    const item = live ? this.validateSurfaceCard(live, args.blockId, access, epoch) : this.validate(this.localCardId(args.blockId, access) ?? args.blockId, access, epoch);
+    // A source that was retracted or erased after the block was written makes the
+    // block unresolvable, not partially resolvable: the caller gets the same code
+    // a direct read would give instead of a silently shorter page.
+    const readable = ref => {
+      const row = this.store.read(ref.id, access);
+      if (row?.status !== 'verified' || row.record.version !== ref.version
+        || (ref.hash !== undefined && row.record.hash !== ref.hash)) throw new Error('Archived source unavailable at requested version');
+      return row;
+    };
     const coverage = userMessage ? item.record.metadata.coverage
       .map(ref => ({ ref, item: this.store.read(ref.id, access) }))
       .filter(row => this.isSessionUserOriginal(row.item, access))
       .sort((a, b) => b.item.record.metadata.sequence - a.item.record.metadata.sequence)
       .map(row => row.ref) : item.record.metadata.coverage;
+    for (const ref of item.record.metadata.coverage) readable(ref);
     if (userMessage && !coverage.length) return { status: 'no-match', blockId: args.blockId, scope: 'selected-block-only' };
     if (args.query !== undefined) {
       if (allowance < 512) return { status: 'budget-refused', availableTokens: Math.max(0, allowance) };
       for (const [index, ref] of coverage.entries()) {
-        const source = this.store.read(ref.id, access).record;
+        const source = readable(ref).record;
         if (!userMessage && source.metadata.eventType !== 'tool/result') continue;
         const match = source.body.indexOf(args.query);
         if (match < 0) continue;
@@ -613,7 +985,7 @@ export class ContextBlocks {
   isSessionUserOriginal(item, access) {
     const { record } = item ?? {};
     return item?.status === 'verified' && record.kind === 'E' && record.status === 'active'
-      && record.metadata.session === access.session && record.metadata.sourceKind === 'host-visible-event'
+      && record.metadata.session === access.session && readableKind(record.metadata)
       && record.metadata.actor === 'user' && record.metadata.eventType === 'user/message'
       && record.metadata.excludedFromIndependentSupport !== true;
   }
@@ -623,7 +995,7 @@ export class ContextBlocks {
       WHERE kind='E' AND status='active' AND mode=?
         AND json_extract(data,'$.owner')=? AND json_extract(data,'$.domain')=?
         AND json_extract(data,'$.metadata.session')=?
-        AND json_extract(data,'$.metadata.sourceKind')='host-visible-event'
+        AND json_extract(data,'$.metadata.sourceKind') IN ('host-visible-event','fork-inherited-event')
         AND json_extract(data,'$.metadata.eventType')='user/message'
         AND json_extract(data,'$.metadata.actor')='user' AND ${this.store.historyContent.literalBodyMatchSql()}
       ORDER BY json_extract(data,'$.metadata.sequence') DESC, id LIMIT 33`)
@@ -659,7 +1031,7 @@ export class ContextBlocks {
       WHERE kind='E' AND status='active' AND mode=?
         AND json_extract(data,'$.owner')=? AND json_extract(data,'$.domain')=?
         AND json_extract(data,'$.metadata.session')=?
-        AND json_extract(data,'$.metadata.sourceKind')='host-visible-event'
+        AND json_extract(data,'$.metadata.sourceKind') IN ('host-visible-event','fork-inherited-event')
         AND json_extract(data,'$.metadata.eventType')='tool/result'
         AND json_extract(data,'$.metadata.sequence')<?
         AND ${this.store.historyContent.literalBodyMatchSql()}
@@ -688,7 +1060,10 @@ export class ContextBlocks {
     if (limit < 512) return { status: 'budget-refused', availableTokens: Math.max(0, limit) };
     let at = index, start = offset;
     while (at < coverage.length) {
-      const ref = coverage[at], source = this.store.read(ref.id, access).record;
+      const ref = coverage[at], stored = this.store.read(ref.id, access);
+      if (stored?.status !== 'verified' || stored.record.version !== ref.version
+        || (ref.hash !== undefined && stored.record.hash !== ref.hash)) throw new Error('Archived source unavailable at requested version');
+      const source = stored.record;
       if (start > source.body.length) throw new TypeError('Cursor exceeds source length');
       if (start > 0 && /[\uD800-\uDBFF]/u.test(source.body[start - 1]) && /[\uDC00-\uDFFF]/u.test(source.body[start]))
         throw new TypeError('Cursor splits a Unicode character');

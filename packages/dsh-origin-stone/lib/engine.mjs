@@ -75,7 +75,12 @@ function scrubProposal(input, access) {
 /** Host-neutral facade. ACL context always comes from the trusted caller, not JSON tool arguments. */
 export class StoneEngine {
   constructor(options) {
-    this.config = { ...defaultSettings, ...functionalDefaults(options), ...options };
+    // A tier-owned key carries no schema default, so a host that resolved the schema may
+    // still hand the key over explicitly set to `undefined`. Dropping those keeps the
+    // tier bundle resolved by `functionalDefaults` authoritative instead of overwritten
+    // by an empty value.
+    const deployment = Object.fromEntries(Object.entries(options ?? {}).filter(([, value]) => value !== undefined));
+    this.config = { ...defaultSettings, ...functionalDefaults(deployment), ...deployment };
     this.deploymentSettings = { ...this.config };
     this.store = new StoneStore(options);
     this.projects = this.store.projects;
@@ -295,7 +300,7 @@ export class StoneEngine {
     }));
   }
 
-  _capture(event, access, activityId, historical = false) {
+  _capture(event, access, activityId, historical = false, inherited = null) {
     return this._measure(() => {
       const settings = this.settings({}, access);
       if (settings.paused || !settings.captureEnabled) return { captured: false, reason: 'capture-paused' };
@@ -315,9 +320,9 @@ export class StoneEngine {
       const actor = event.actor ?? (event.type === 'user/message' ? 'user' : event.type.startsWith('tool/') ? 'tool' : 'assistant');
       if (!['user', 'assistant', 'tool'].includes(actor)) throw new Error('Invalid visible actor');
       const id = this.captureId(event, access);
-      this.archive.observe(seen, access);
+      if (!historical) this.archive.observe(seen, access);
       this.activity.progress(activityId, 'archive');
-      const types = captureEventTypes(event.type, actor, seen.text, event.isError);
+      const types = historical ? null : captureEventTypes(event.type, actor, seen.text, event.isError);
       const write = () => {
       const original = this.store._put({ id, kind: 'E', title: `${event.type} / ${event.seq}`,
         body: seen.text, scope: archiveScope(access), subject: actor,
@@ -326,7 +331,9 @@ export class StoneEngine {
           project: access.project, workspace: access.workspace,
           sequence: event.seq, origin: { session: access.session, id: event.id, seq: event.seq },
           toolCallId: event.toolCallId ?? null, toolName: event.toolName ?? null, isError: event.isError ?? null,
-          sourceKind: historical ? 'host-history-import' : 'host-visible-event', checkedObject: 'Recorded visible event and content identity, not objective truth' } }, access);
+          sourceKind: inherited ? 'fork-inherited-event' : historical ? 'host-history-import' : 'host-visible-event',
+          ...(inherited ? { inheritedBinding: inherited } : {}),
+          checkedObject: 'Recorded visible event and content identity, not objective truth' } }, access);
       this.archive.observe(seen, access, original, this.config.archiveChunkBytes ?? 524288);
       if (!historical && original.metadata.sourceKind === 'host-visible-event') {
         this.captureProcessing.enqueue(original, access, types, settings.experienceLearningEnabled);
@@ -352,6 +359,19 @@ export class StoneEngine {
   archiveHistoricalEvent(event, access) {
     if (!this.store.inTransaction) throw new Error('Historical capture requires a page transaction');
     return this._capture(event, access, undefined, true);
+  }
+
+  /**
+   * Archive one event that this session inherited from a host fork checkpoint.
+   *
+   * The record stays in the child's own scope and carries the checkpoint that
+   * vouches for it, so a reader can require "the card that is still valid" rather
+   * than "any imported row". The parent library is never opened and the parent's
+   * scope is never guessed: the only input is the child's own log.
+   */
+  archiveInheritedEvent(event, access, bindingId) {
+    if (typeof bindingId !== 'string' || !bindingId) throw new Error('Inherited capture requires the checkpoint that vouches for it');
+    return this._capture(event, access, undefined, true, bindingId);
   }
 
   _extractLiteralCandidate() {

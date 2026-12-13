@@ -20,9 +20,10 @@ import { isRuleValidationEvidence } from './provenance.mjs';
 import { ContextScheduler } from './context-scheduler.mjs';
 import { createContextRecovery } from './context-recovery.mjs';
 import { deliveryBatches, deliverySelection, expandDeliverySelection } from './delivery-selection.mjs';
-import { ContextBlocks, blockCardId, contextBlockBody } from './context-blocks.mjs';
+import { ContextBlocks, ARCHIVE_HINT, blockCardId, contextBlockBody } from './context-blocks.mjs';
+import { ContextSourceArchive, sourceUnavailable } from './context-source-archive.mjs';
 import { compressionShrink, nativeNoShrink } from './context-shrink.mjs';
-import { prepareOriginalIndex, recoverableSummaryFailure } from './context-fallback.mjs';
+import { prepareOriginalIndex, recoverableSummaryFailure, referenceSpan } from './context-fallback.mjs';
 import { selectWorkingRegion, adaptiveWorkingRegions, workingSummaryRegions, prepareWorkingSummary } from './working-context.mjs';
 
 
@@ -38,6 +39,9 @@ import { resultTool, resultToolName, technicalResultToolFor, technicalInstructio
 const COLLABORATION_PLAN_MS = 50;
 const MAX_COLLABORATION_REGIONS_CHECKED = 6;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const sourceDeadline = deadline => {
+  if (performance.now() >= deadline) throw Object.assign(new Error('Context candidate planning time elapsed'), { code: 'CONTEXT_COLLABORATION_DEADLINE' });
+};
 // Cordis returns a new caller-tracing proxy per lookup; its public original
 // symbol identifies the underlying provider without bypassing the traced call.
 const serviceIdentity = value => value?.[symbols.original] ?? value;
@@ -106,6 +110,10 @@ const SURFACE_SHRINK_RATIO = .10;
 // here and reverted: it starved legitimate small-window maintenance (context-maintenance
 // fixture) without adding protection the projection gate did not already provide.
 const SMALL_SURFACE_TOKENS = 65536;
+// Fixed per-call instruction envelope a summary request carries on top of the material
+// it summarises (system prompt, output contract tool, envelope). Priced per call so the
+// payback gate measures the auxiliary request instead of the whole live prefix.
+const SUMMARY_ENVELOPE_TOKENS = 2048;
 const REASONING_OUTPUT_LIMIT = 'ORIGIN_STONE_REASONING_OUTPUT_LIMIT';
 const EMPTY_OUTPUT_LIMIT = 'ORIGIN_STONE_EMPTY_OUTPUT_LIMIT';
 const RECALL_SOURCE_CHANGED = 'ORIGIN_STONE_RECALL_SOURCE_CHANGED';
@@ -391,15 +399,45 @@ export function historyTokens(event) {
 }
 const isHumanRequest = event => event?.type === 'user/message' && ['user', 'human'].includes(event.data.source?.kind);
 
+function referenceMessage(event) {
+  if (!isHumanRequest(event) || event.data.content?.length !== 1 || event.data.content[0]?.type !== 'text') return;
+  if (Object.keys(event.data.content[0]).length !== 2) return;
+  const text = event.data.content[0].text;
+  if (referenceSpan(text)) return text;
+}
+
+function relayBridge(event) {
+  const content = event?.type === 'assistant/message' && event.data.message.content;
+  if (content?.length === 1 && content[0]?.type === 'text' && typeof content[0].text === 'string'
+    && Object.keys(content[0]).length === 2 && Buffer.byteLength(content[0].text) <= 1200) return content[0].text;
+}
+
+// At pre-step the next user input can still be outside the visible surface.
+// Only a matching turn end closes the final visible plain reply.
+export function completedReply(session, messages) {
+  if (!messages?.some(m=>m.role==='user' && ['user','human'].includes(m.source?.kind))) return;
+  const seq=session.surface.nodes.at(-1);
+  if (!Number.isSafeInteger(seq)) return;
+  const reply=session.eventAt(seq);
+  if (reply.type!=='assistant/message' || reply.data.turn==null
+      || !reply.data.message.content.every(b=>b.type==='text')) return;
+  for(let i=seq+1;i<Math.min(seq+33,session.seq);i++){
+    const e=session.eventAt(i);
+    if(e.type==='turn/end' && e.data.turn===reply.data.turn) return seq;
+    if(e.type!=='step/end') break;
+  }
+}
+
 export function selectRegion(session, retain = 4, incremental = false, maxTokens = Infinity,
-  { sizeOf = historyTokens, completeTurns = false, includeNativeCheckpoints = false } = {}) {
+  { sizeOf = historyTokens, completeTurns = false, singleTurn = false, includeNativeCheckpoints = false, closedThrough } = {}) {
   const nodes = session.surface.nodes;
   let balance = 0, start, end, startIndex, tokens = 0, turnEnd;
   // A balanced tool pair is not a complete user turn. Keep the latest real
   // request and every action since it verbatim until a later request arrives.
   // Otherwise a mid-turn compaction can erase the requested action while
   // retaining its result, inviting the model to infer and execute a next task.
-  const currentRequest = nodes.findLastIndex(seq => isHumanRequest(session.eventAt(seq)));
+  const currentRequest = closedThrough != null && nodes.at(-1)===closedThrough ? -1
+    : nodes.findLastIndex(seq => isHumanRequest(session.eventAt(seq)));
   const limit = Math.min(Math.max(0, nodes.length - retain), currentRequest < 0 ? nodes.length : currentRequest);
   const barrier = incremental && incremental !== 'islands' ? nodes.reduce((last, seq, index) => {
     const event = session.eventAt(seq);
@@ -412,8 +450,10 @@ export function selectRegion(session, retain = 4, incremental = false, maxTokens
       if (start !== undefined) break;
       continue;
     }
-    if (start === undefined && index > barrier && event.type !== 'system/message' && balance === 0 && index < limit
+    if (start === undefined && index > barrier && (singleTurn ? isHumanRequest(event) : event.type !== 'system/message')
+      && balance === 0 && index < limit
       && (incremental !== 'islands' || historyTokens(event) > 0)) { start = seq; startIndex = index; }
+    if (singleTurn && start !== undefined && index > startIndex && balance === 0 && isHumanRequest(event)) break;
     if (completeTurns && start !== undefined && index > startIndex && balance === 0 && tokens <= maxTokens
       && isHumanRequest(event)) turnEnd = end;
     if (event.type === 'assistant/message') balance += event.data.message.content.filter(block => block.type === 'tool-call').length;
@@ -529,6 +569,10 @@ export class HostRuntime {
     this.overflowRetries = new WeakMap();
     this.recallProjectionRetries = new WeakMap();
     this.contextAbort = new AbortController();
+    this.providerStops = new Map();
+    this.sourceArchive = new ContextSourceArchive(this);
+    this.archiveSelections = new WeakMap();
+    this.sourceToolIndex = new WeakMap();
     this.contextRecovery = createContextRecovery(engine.store, { maxFailures: config.contextMaxFailures,
       onError: error => failure('context-recovery-storage', error) });
     this.scheduler = new ContextScheduler({ cooldownMs: config.contextCooldownMs, maxFailures: config.contextMaxFailures,
@@ -573,7 +617,7 @@ export class HostRuntime {
     engine.runtimeMetrics = state.runtimeMetrics;
     this.control({ owner: identity.owner, domain: identity.domain, mode: 'real' });
   }
-  close() { this.efficiency.close(); this.contextReadings.close(); this.cacheMaintenance.clear(); this.requestObservation.clear(); this.contextAbort.abort(); this.abort.abort(new Error('Origin Stone runtime disposed')); this.nativeAutomatic.close(); this.scheduler.cancel(); this.contextRecovery.close(); this.candidates.clear(); this.blockReadHolds.clear(); this.maintenance.clear(); this.summarySegments.clear(); this.summarySegmentCalls.clear(); this.summaryFailures.clear(); this.operations.clear(); this.restored.clear(); this.deliveries.clear(); }
+  close() { this.sourceArchive.clear(); this.efficiency.close(); this.contextReadings.close(); this.cacheMaintenance.clear(); this.requestObservation.clear(); this.contextAbort.abort(); this.abort.abort(new Error('Origin Stone runtime disposed')); this.nativeAutomatic.close(); this.scheduler.cancel(); this.contextRecovery.close(); this.candidates.clear(); this.blockReadHolds.clear(); this.maintenance.clear(); this.summarySegments.clear(); this.summarySegmentCalls.clear(); this.summaryFailures.clear(); this.operations.clear(); this.restored.clear(); this.deliveries.clear(); }
   functionalSettingsChanged(previous, next, access) {
     const changed = FUNCTIONAL_KEYS.filter(key => previous[key] !== next[key]);
     for (const key of FUNCTIONAL_KEYS) this.config[key] = next[key];
@@ -600,12 +644,14 @@ export class HostRuntime {
     this.cacheMaintenance.clear();
     this.contextAbort.abort(new Error('Context ownership changed; discard pending Origin Stone compression'));
     this.contextAbort = new AbortController();
+    this.sourceArchive.clear();
     this.scheduler.cancel(); this.candidates.clear(); this.blockReadHolds.clear();
     this.maintenance.clear(); this.summarySegments.clear(); this.summarySegmentCalls.clear(); this.summaryFailures.clear();
     this.contextPolicies = new WeakMap(); this.foldAttempts.clear();
     this.restored.clear();
     this.state.context = {};
     this.state.contextCatchup = {};
+    this.state.contextVerification = {};
     this.state.lastBudget = null;
     this.control(access);
   }
@@ -777,6 +823,11 @@ export class HostRuntime {
     return AbortSignal.any([this.abort.signal, this.auxiliaryAbort.signal]);
   }
   async requestJson({ agent, purpose, input, maxTokens, signal, instruction, deliveryBatch, preparationId }) {
+    // A terminal main-route error (balance, auth, revoked access) stops new paid
+    // auxiliary dispatches. Work already in flight settles and is accounted; the
+    // main failure is never masked by a summary that starts afterwards.
+    const selected = this.auxiliaryRoute(agent);
+    this.checkProviderStop(this.access(agent), selected);
     const auxiliarySignal = this.auxiliaryCallSignal();
     const deliveryContract=purpose==='origin-stone-delivery'?deliverySelection(input,maxTokens,deliveryBatch):null;
     if (deliveryContract) {
@@ -820,7 +871,7 @@ export class HostRuntime {
     const timeout = purpose === 'origin-stone-summary' ? null : AbortSignal.timeout(this.config.deliveryTimeoutMs);
     const operationSignal = AbortSignal.any([transport.signal, auxiliarySignal, ...(signal ? [signal] : []), ...(timeout ? [timeout] : [])]);
     operationSignal.throwIfAborted();
-    const capacity = await this.capacity(agent, operationSignal, { ...this.auxiliaryRoute(agent), maxTokens });
+    const capacity = await this.capacity(agent, operationSignal, { ...selected, maxTokens });
     operationSignal.throwIfAborted();
     // Selectable thinking levels are capabilities, not a configured default.
     // Do not activate optional reasoning just because "low" is available.
@@ -902,6 +953,10 @@ export class HostRuntime {
     const settings = this.engine.settings({}, access);
     const ledger = this.config.enabled && this.config.capture && !settings.paused && settings.captureEnabled ? this.engine.usageLedger : null;
     const observation = this.observeRequest(options, access);
+    this.checkProviderStop(access,options);
+    const currentRoute = this.auxiliaryRoute(agent);
+    if (currentRoute.provider !== selected.provider || currentRoute.model !== selected.model || this.config.auxiliaryCallsEnabled === false)
+      throw Object.assign(new Error('Auxiliary authorization changed before dispatch'),{code:'AUXILIARY_DISABLED'});
     const accounting = { id: requestId, purpose, provider: options.provider, model: options.model, observation, preparationId };
     const activity = !deliveryContract && this.engine.activity?.start('model', 'model', access,
       { flow: purpose === 'origin-stone-summary' ? 'context' : 'memory', component: purpose === 'origin-stone-summary' ? 'summary' : 'model' });
@@ -920,6 +975,7 @@ export class HostRuntime {
       this.engine.activity?.progress(activity, 'model');
       if (prefix && !prefix.current()) { diagnostics.failureCode = 'cancelled'; throw new Error('Summary prefix no longer matches current context'); }
       operationSignal.throwIfAborted();
+      this.checkProviderStop(access, options);
       const result = await collect(this.ctx.get('llm').stream(options), operationSignal, this.config.auxiliaryOutputBytes, observed => { usage = observed; }, diagnostics, outputTool?.name);
       // A newer cache receipt changes future admission. An already-sent
       // summary still needs valid sources and authorization when it returns.
@@ -959,6 +1015,7 @@ export class HostRuntime {
       Object.defineProperty(value, '__originStoneReceipt', { value: { requestId, purpose, ...numericUsage, elapsedMs: Math.round(performance.now() - began) } });
       return value;
     } catch (error) {
+      if (!operationSignal.aborted) this.noteProviderFailure(error,access,options);
       if (summaryContract && !operationSignal.aborted && summaryIssues.includes(diagnostics.validationIssue)) {
         if (this.summaryFailures.size >= 128 && !this.summaryFailures.has(feedbackKey)) this.summaryFailures.delete(this.summaryFailures.keys().next().value);
         this.summaryFailures.set(feedbackKey, { at: Date.now(), issue: diagnostics.validationIssue });
@@ -1045,11 +1102,15 @@ export class HostRuntime {
   }
   readingKey(access) {return hash(['owner','domain','mode','project','workspace','session','task'].map(k=>access[k]??null));}
   inputReading(access) {return this.contextReadings.get(this.readingKey(access));}
+  projectionKey(agent, options, packed) {
+    return hash([this.readingKey(this.access(agent)), agent.session.surface?.replaceGeneration ?? null,
+      options.tools ?? [], options.toolHistory ?? null, !!packed]);
+  }
   /** Observe numeric metadata and preserve the host's strict stream contract. */
   observeMain(agent, options, next, inputEstimate) {
     const self = this;
     return (async function* () {
-      let sampleId, requestId, access, usage, cacheObservation, status = 'failed';
+      let sampleId, requestId, access, usage, cacheObservation, adopted = [], status = 'failed';
       let firstTextMs, firstToolCallMs;
       let retryableReasoningLimit = false, retryableEmptyLimit = false, sawReasoning = false;
       const output = new UsageOutputObserver();
@@ -1086,7 +1147,25 @@ export class HostRuntime {
             const compactionIds = new Set(options.messages
               .filter(message => message.source?.kind === 'compact-checkpoint')
               .map(message => message.source.compactionId));
-            for (const id of compactionIds) self.engine.contextAccounting.linkFirstMainAttempt(id, requestId, access);
+            const accounting = self.engine.contextAccounting;
+            if (compactionIds.size) {
+              const pending = self.state.contextVerification?.[access.session] ?? accounting.pendingVerification(access);
+              const linked = new Set();
+              for (const id of compactionIds) if (accounting.linkFirstMainAttempt(id, requestId, access)) linked.add(id);
+              adopted = pending.filter(row => linked.has(row.compactionId));
+              const run = self.state.contextPolicy?.[access.session]?.lastRun;
+              if (adopted.length && run) {
+                const target = adopted.at(-1).targetTokens;
+                run.nextRequestTokens = inputEstimate;
+                run.nextRequestWithinTarget = target ? inputEstimate <= target : null;
+              }
+              for (const row of pending) if (!compactionIds.has(row.compactionId)) {
+                accounting.recordContextEvent({kind:'recovery', status:'not-projected', blockId:row.blockId,
+                  compactionId:row.compactionId, attemptId:requestId, code:'CONTEXT_CHECKPOINT_NOT_PROJECTED'},access);
+              }
+              self.state.contextVerification ??= {};
+              self.state.contextVerification[access.session] = [];
+            }
           } catch (error) { self.failure('context-accounting', error); }
         }
         if (access && self.config.contextAutomation === 'adaptive' && options.provider && options.model && !options.signal?.aborted) {
@@ -1101,7 +1180,10 @@ export class HostRuntime {
             const envelope = hash([options.reasoningEffort ?? null, options.system ?? null, leadingSystem,
               options.tools ?? [], options.toolHistory ?? null]);
             self.cacheMaintenance.invalidateChangedEnvelope(key, route, envelope);
-            cacheObservation = { key, route, envelope };
+            const projectionKey = self.projectionKey(agent,options,self.efficiency.packedRequests.has(options.messages));
+            const forecast = self.projectedInputPressure.estimate(agent.session,{...options,projectionKey},inputEstimate);
+            cacheObservation = { key, route, envelope, projectionKey, forecast };
+            self.contextReadings.row(key).forecast = forecast;
           } catch (error) { self.failure('cache-maintenance-observation', error); }
         }
         for await (const chunk of next()) {
@@ -1137,12 +1219,19 @@ export class HostRuntime {
       } finally {
         if (options.signal?.aborted) status = 'cancelled';
         const diagnostics = output.diagnostics();
+        if (adopted.length) try {
+          const checked = inspectUsage(usage, { outcome:status, diagnostics });
+          const sample = cacheCall({ ...checked, usageStatus:checked.status, provider:options.provider, model:options.model });
+          for (const row of adopted) self.settleContextVerification(agent, access.session,
+            {inputTokens:inputEstimate, actualTokens:sample?.input ?? null, attemptId:requestId, status}, row);
+        } catch (error) { self.failure('context-verification', error, agent); }
         try {
           if (cacheObservation && self.config.contextAutomation === 'adaptive') {
             const checked = inspectUsage(usage, { outcome: status, diagnostics });
             const sample = status === 'succeeded' && cacheCall({ ...checked, usageStatus: checked.status,
               provider: options.provider, model: options.model });
-            if (sample) self.projectedInputPressure.observe(agent.session, options, inputEstimate, sample.input);
+            if (sample) self.projectedInputPressure.observe(agent.session,
+              {...options,projectionKey:cacheObservation.projectionKey}, inputEstimate, sample.input);
             if (sample?.read > 0) {
               const prices = requestPrices(options, self.ctx.get('tokenMeter'), self.ctx.get('llm'));
               const positions = new Map();
@@ -1217,11 +1306,12 @@ export class HostRuntime {
       ? measureRequest(null, projected.options, meter, llm)
       : measureRequest(agent, options, meter, llm, history);
     timings.measureMs += performance.now() - measureStarted;
+    const projectionRoute = {...capacity.route,projectionKey:this.projectionKey(agent,projected?.options ?? options,projected?.changes.length)};
     const projectedInputTokens = projected?.changes.length
-      ? this.projectedInputPressure.estimate(agent.session, capacity.route, pressure.inputEstimate) : pressure.inputTokens;
+      ? this.projectedInputPressure.estimate(agent.session, projectionRoute, pressure.inputEstimate) : pressure.inputTokens;
     const qualityInputTokens = this.config.contextBurstProtection && this.config.contextQualityCapTokens > 0
       && capacity.window > this.config.contextQualityCapTokens
-      ? this.projectedInputPressure.estimate(agent.session, capacity.route, pressure.inputEstimate) : projectedInputTokens;
+      ? this.projectedInputPressure.estimate(agent.session, projectionRoute, pressure.inputEstimate) : projectedInputTokens;
     const budget = { ...capacity, ...pressure, inputUpperBound: pressure.inputEstimate, projectedInputTokens,
       qualityInputTokens,
       expectedNewMaterialTokens: this.config.contextNewMaterialTokens, outputReserve: capacity.output,
@@ -1242,18 +1332,20 @@ export class HostRuntime {
     return budget;
   }
   /** Expand prior native checkpoints back to original events; never summarize an old summary alone. */
-  originalSeqs(session, seqs, seen = new Set()) {
+  originalSeqs(session, seqs, seen = new Set(), deadline = Infinity) {
     const result = [];
     for (const seq of seqs) {
+      sourceDeadline(deadline);
       if (seen.has(seq)) continue; seen.add(seq);
       const event = session.eventAt(seq);
       const source = event?.type === 'user/message' ? event.data.source : null;
       if (source?.kind === 'compact-checkpoint') {
         let expanded = false;
         for (let index = 0; index < session.seq; index++) {
+          if (index % 64 === 0) sourceDeadline(deadline);
           const prior = session.eventAt(index);
           if (prior?.type === 'compaction/summary' && prior.data.compactionId === source.compactionId) {
-            result.push(...this.originalSeqs(session, prior.data.shadowedSeqs, seen)); expanded = true; break;
+            result.push(...this.originalSeqs(session, prior.data.shadowedSeqs, seen, deadline)); expanded = true; break;
           }
         }
         if (!expanded) throw new Error('Prior checkpoint has no readable original coverage');
@@ -1261,47 +1353,122 @@ export class HostRuntime {
     }
     return result;
   }
-  sourceRecords(agent, seqs, { adoptMissing = false, deadline = Infinity } = {}) {
+  /** Resolve visible source events to their exact archive references. Shared by
+   * the foreground read and the catch-up prefetch so both use the same pair and
+   * scope rules. Building references never writes; capture stays behind the
+   * single-writer background queue. */
+  sourceRefs(agent, seqs, deadline = Infinity, { tolerant = false } = {}) {
     const access = this.access(agent);
-    const originals = this.originalSeqs(agent.session, seqs);
-    const callIds = new Set(originals.flatMap(seq => agent.session.eventAt(seq)?.type === 'assistant/message' ? agent.session.eventAt(seq).data.message.content.filter(block => block.type === 'tool-call').map(block => block.id) : []));
-    const checkDeadline = () => {
-      if (performance.now() >= deadline) throw Object.assign(new Error('Context candidate planning time elapsed'), { code: 'CONTEXT_COLLABORATION_DEADLINE' });
-    };
-    const callNames = new Map();
-    for (let seq = 0; seq < agent.session.seq; seq++) {
-      if (seq % 64 === 0) checkDeadline();
-      const event = agent.session.eventAt(seq);
-      if (event.type !== 'tool/call') continue;
-      callNames.set(event.data.callId, event.data.name);
-      if (callIds.has(event.data.callId)) originals.push(seq);
+    const session = agent.session, generation = session.surface.replaceGeneration;
+    const originals = this.originalSeqs(session, seqs, new Set(), deadline);
+    let toolIndex = this.sourceToolIndex.get(session);
+    if (!toolIndex || toolIndex.generation !== generation) {
+      toolIndex = { generation, next: 0, names: new Map(), seqs: new Map() };
+      this.sourceToolIndex.set(session, toolIndex);
     }
-    const selected = [];
+    const { names, seqs: calls } = toolIndex;
+    for (; toolIndex.next < session.seq; toolIndex.next++) {
+      if (toolIndex.next % 64 === 0) sourceDeadline(deadline);
+      const event = session.eventAt(toolIndex.next);
+      if (event?.type !== 'tool/call') continue;
+      const { callId, name } = event.data;
+      names.set(callId, name);
+      const list = calls.get(callId) ?? [];
+      list.push(toolIndex.next); calls.set(callId, list);
+    }
+    const appended = new Set();
     for (const seq of originals) {
-      checkDeadline();
-      const event = agent.session.eventAt(seq);
-      const normalized = normalizeEvent(agent.session, event, this.config.archiveMaxBytes ?? this.config.maxEventBytes);
-      if (!normalized || normalized.toolName === 'dsh_origin_stone' || callNames.get(normalized.toolCallId) === 'dsh_origin_stone') continue;
-      const id = `event-${hash({ owner: access.owner, domain: access.domain, mode: access.mode ?? 'real', session: access.session, event: normalized.id }).slice(0, 40)}`;
-      // Late activation has no archive for pre-existing host events. Capture
-      // only selected, complete originals through the normal scoped policy.
-      // Existing changed/revoked/deleted records are never overwritten/revived.
-      let item = this.engine.read(id, access);
-      if (!normalized.omitted && !item && adoptMissing && this.config.capture !== false && this.control(access).automaticCompaction) {
-        // read() deliberately conceals tombstones and inaccessible records.
-        // Never turn that absence into a capture attempt or reset their archive
-        // erasure receipt. Only test existence for this trusted, scoped event ID.
-        if (this.engine.store.db.prepare('SELECT 1 FROM records WHERE id=?').get(id)) throw Object.assign(
-          new Error(`Original event ${seq} is unavailable; refusing to re-archive an existing hidden or erased record`), { code: 'CONTEXT_ORIGINAL_UNAVAILABLE' });
-        this.engine.capture({ ...normalized, ...(normalized.toolCallId && !normalized.toolName ? { toolName: callNames.get(normalized.toolCallId) } : {}) }, access);
-        item = this.engine.read(id, access);
+      sourceDeadline(deadline);
+      const event = session.eventAt(seq);
+      if (event?.type === 'assistant/message') for (const block of event.data.message.content) {
+        if (block.type === 'tool-call') for (const callSeq of calls.get(block.id) ?? []) appended.add(callSeq);
       }
-      if (normalized.omitted || !item) throw new Error(`Original event ${seq} is not completely archived; refusing lossy replacement`);
-      if (item.record.status !== 'active' || item.status !== 'verified') throw new Error(`Original event ${seq} changed or needs review`);
-      selected.push(item);
     }
-    if (!selected.length) throw new Error('No archived originals available for compaction');
-    return [...new Map(selected.map(item => [item.record.id, item])).values()];
+    const normalize = ({ event }) => {
+      const row = normalizeEvent(session, event, this.config.archiveMaxBytes ?? this.config.maxEventBytes);
+      if (!row || row.toolName === 'dsh_origin_stone' || names.get(row.toolCallId) === 'dsh_origin_stone') return null;
+      return row.toolCallId && !row.toolName ? { ...row, toolName: names.get(row.toolCallId) } : row;
+    };
+    const refs = [];
+    for (const seq of new Set([...originals, ...[...appended].sort((a, b) => a - b)])) {
+      sourceDeadline(deadline);
+      const ref = { seq, event: session.eventAt(seq) };
+      const row = normalize(ref);
+      if (!row) continue;
+      // A prefetch covers many regions; an unarchivable one is left for the
+      // candidate that actually needs it, which still refuses a lossy replacement.
+      if (row.omitted) { if (tolerant) continue; throw sourceUnavailable(seq); }
+      refs.push({ ...ref, id: this.engine.captureId(row, access) });
+    }
+    if (!refs.length) throw new Error('No archived originals available for compaction');
+    return { refs, normalize, session, access, generation };
+  }
+  /** One background job for the whole catch-up scope. Preparing only the first
+   * batch makes every later batch enqueue its own tiny job and stop at the first
+   * pending region, which is how a 40-pair backlog kept its full prompt. The job
+   * keeps the normal per-record scope, version and permission checks. */
+  prefetchSources(agent, regions, deadline = Infinity) {
+    const access = this.access(agent);
+    const control = this.control(access), settings = this.engine.settings({}, access);
+    if (this.config.capture === false || !control.automaticCompaction || settings.captureEnabled === false || settings.paused) return null;
+    const seqs = new Set();
+    // Every region kind the same boundary could rank, not only tool cards:
+    // a conversational span needs its user/assistant originals archived too.
+    for (const region of regions) for (const seq of region.seqs) seqs.add(seq);
+    if (!seqs.size) return null;
+    const { refs, normalize } = this.sourceRefs(agent, [...seqs], deadline, { tolerant: true });
+    const { store } = this.engine;
+    return store._withoutBusyWait(() => {
+      const missing = [];
+      for (let cursor = 0; cursor < refs.length; cursor += 256) {
+        const page = refs.slice(cursor, cursor + 256);
+        // Presence includes tombstones; only the evidence reader decides whether
+        // archived bytes are still usable, so an erased original is never revived.
+        const found = new Set(store.db.prepare(`SELECT id FROM records WHERE id IN (${page.map(() => '?').join(',')})`)
+          .all(...page.map(ref => ref.id)).map(row => row.id));
+        for (const ref of page) if (!found.has(ref.id)) missing.push(ref);
+      }
+      if (!missing.length) return { status: 'ready', total: 0, cursor: 0, elapsedMs: 0 };
+      const key = hash([access.owner, access.domain, access.mode, access.session, access.project, access.workspace,
+        access.task, control.epoch, agent.session.surface.replaceGeneration, 'catchup-prefetch']);
+      return this.sourceArchive.enqueue(key, agent, access, control, missing, normalize);
+    });
+  }
+  sourceRecords(agent, seqs, { adoptMissing = false, deadline = Infinity } = {}) {
+    const { refs, normalize, session, access, generation } = this.sourceRefs(agent, seqs, deadline);
+    const { store } = this.engine;
+    return store._withoutBusyWait(() => {
+      if (adoptMissing && this.config.capture !== false) {
+        const missing = [];
+        for (let cursor = 0; cursor < refs.length; cursor += 128) {
+          sourceDeadline(deadline);
+          const page = refs.slice(cursor, cursor + 128);
+          // Presence includes tombstones: only the scoped evidence reader below
+          // decides that archived bytes are usable.
+          const found = new Set(store.db.prepare(`SELECT id FROM records WHERE id IN (${page.map(() => '?').join(',')})`)
+            .all(...page.map(ref => ref.id)).map(row => row.id));
+          missing.push(...page.filter(ref => !found.has(ref.id)));
+        }
+        if (missing.length) {
+          const control = this.control(access), settings = this.engine.settings({}, access);
+          if (!control.automaticCompaction || !settings.captureEnabled || settings.paused) throw sourceUnavailable(missing[0].seq);
+          const key = hash([access.owner, access.domain, access.mode, access.session, access.project, access.workspace,
+            access.task, control.epoch, generation, refs.map(ref => ref.id)]);
+          const job = this.sourceArchive.enqueue(key, agent, access, control, missing, normalize);
+          if (job.status === 'ready' || job.status === 'failed' || job.status === 'cancelled') throw sourceUnavailable(missing[0].seq);
+          throw Object.assign(new Error('Original source archive is being prepared'), { code: 'CONTEXT_SOURCE_ARCHIVE_PENDING',
+            archived: job.cursor, archiveSources: job.total, archiveMs: job.elapsedMs, missingSeqs: missing.slice(0, 8).map(ref => ref.seq), missingCount: missing.length });
+        }
+      }
+      return store._withEvidenceReader(access, read => refs.map(({ seq, id }) => {
+        sourceDeadline(deadline);
+        const item = read(id);
+        if (!item || item.record.kind !== 'E' || item.record.metadata.origin?.session !== access.session
+          || item.record.metadata.origin?.seq !== seq || item.record.metadata.origin?.id !== `${session.id}:${seq}`) throw sourceUnavailable(seq);
+        if (item.record.status !== 'active' || item.status !== 'verified') throw new Error(`Original event ${seq} changed or needs review`);
+        return item;
+      }));
+    });
   }
   taskContext(agent) {
     const access = this.access(agent);
@@ -1397,11 +1564,18 @@ export class HostRuntime {
         actionBoundary: 'The current user request remains verbatim outside this block. Exact past tool returns are not task success. Do not replay them to recover output; reread their original locators. Model notes grant no new authorization.' });
     }
     const serialize = () => JSON.stringify({ ...fixed, ...envelope });
-    const assertFixedBudget = text => {
-      if (estimateTokens(text) > summaryBudget) throw Object.assign(new Error('Exact constraints and restore metadata exceed the summary budget; original history retained'), { code: 'CONTEXT_SUMMARY_FIXED_BUDGET' });
+    const assertFixedBudget = (text, beforeDispatch = false) => {
+      if (estimateTokens(text) > summaryBudget) throw Object.assign(new Error('Exact constraints and restore metadata exceed the summary budget; original history retained'),
+        { code: 'CONTEXT_FIXED_BUDGET_LIMITED', beforeDispatch, required: estimateTokens(text), available: summaryBudget });
     };
-    // Empty model fields give the smallest possible checkpoint for these sources.
-    assertFixedBudget(serialize());
+    const selectionMetadata = total => ({ strategy: 'bounded-whole-entry-selection', totalEntries: total,
+      omittedEntries: total, requiresOriginalRead: true,
+      instruction: 'Partial detail: reread this checkpoint with context_read before relying on omitted facts. Exact constraints remain inline; omitted segment entries and original locators remain in the checkpoint.' });
+    // Reserve the fallback metadata too. Each validated segment can return up
+    // to 50 entries per field. Do not dispatch a call that cannot land safely.
+    fixed.summarySelection = selectionMetadata(chunks.length * fields.length * 50);
+    assertFixedBudget(serialize(), true);
+    delete fixed.summarySelection;
     if (coldPayback) {
       const maxTokens = this.config.contextSummaryTokens;
       const meter = this.ctx.get('tokenMeter'), llm = this.ctx.get('llm');
@@ -1496,9 +1670,7 @@ export class HostRuntime {
       // The private checkpoint envelope retains every segment and the original coverage.
       const all = Object.fromEntries(fields.map(field => [field, envelope[field]]));
       const total = fields.reduce((n, field) => n + all[field].length, 0);
-      fixed.summarySelection = { strategy: 'bounded-whole-entry-selection', totalEntries: total,
-        omittedEntries: total, requiresOriginalRead: true,
-        instruction: 'Partial detail: reread this checkpoint with context_read before relying on omitted facts. Exact constraints remain inline; omitted segment entries and original locators remain in the checkpoint.' };
+      fixed.summarySelection = selectionMetadata(total);
       for (const field of fields) envelope[field] = [];
       assertFixedBudget(serialize());
       for (const field of ['corrections', 'open', 'validations', 'goals', 'decisions']) for (const entry of all[field]) {
@@ -1531,12 +1703,19 @@ export class HostRuntime {
     // An archive-only cooldown must not hide different material when the
     // adapter is about to exhaust output room. Keep the failed region held.
     const hardRecovery = hard && this.config.contextPreset === 'cache-first';
-    const auxiliaryDisabled = this.config.auxiliaryCallsEnabled === false;
+    const auxiliaryDisabled = this.config.auxiliaryCallsEnabled === false || this.config.contextPaidSummary === 'off';
     const archiveOnly = policy.adaptive && (auxiliaryDisabled || modelState.recoveryUnavailable || backingOff && !hardRecovery);
     const indexedRegion = region => policy.adaptive && region.kind !== 'working-tool-history'
       && (archiveOnly || recoverable && (backingOff || modelState.failures >= this.scheduler.maxFailures)
         && hash(region.seqs) === modelState.lastSurface);
-    const useful = region => !this.scheduler.isNoBenefit(access.session, { epoch, material: hash(region.seqs), region: {kind:indexedRegion(region) ? 'archived-context' : region.kind} });
+    // The reason a candidate is retired now says which one it is. Before this, a
+    // budget that had no room and a region that would not shrink both produced the
+    // same code, so the capacity path could not tell them apart.
+    const noBenefitCondition = this.noBenefitCondition(budget);
+    const fixedBudget = this.fixedBudgetLimited(budget);
+    const noBenefitReason = fixedBudget ? 'CONTEXT_FIXED_BUDGET_LIMITED' : 'CONTEXT_NO_NET_SHRINK';
+    const useful = region => !this.scheduler.isNoBenefit(access.session, { epoch, material: hash(region.seqs),
+      condition: noBenefitCondition, region: {kind:indexedRegion(region) ? 'archived-context' : region.kind} });
     const nodes = agent.session.surface.nodes;
     // Protect a bounded recent workset; older exact constraints remain in validated summaries.
     let retain = policy.contextRetainMessages;
@@ -1558,10 +1737,20 @@ export class HostRuntime {
       return event.type === 'tool/result' && bytes > policy.contextChunkTokens ? 0 : bytes;
     } } : undefined;
     const incremental = policy.adaptive ? 'islands' : true;
+    const hitFixedBudget = region => region && this.scheduler.isNoBenefit(access.session,
+      { epoch, material: hash(region.seqs) }, 'CONTEXT_FIXED_BUDGET_LIMITED');
+    let splitHistory = false;
     const choose = (session, keep) => {
+      if (splitHistory) return selectRegion(session, keep, incremental, Infinity, { singleTurn: true });
       const wide = selectRegion(session, keep, incremental, historyBudget, selection);
       if (!batchHistory || !hardRecovery || !wide || useful(wide) && !indexedRegion(wide)) return wide;
       const narrow = selectRegion(session, keep, incremental, historicalBound);
+      // At a real capacity boundary, try a complete historical turn when a
+      // larger interval could not carry its mandatory exact text.
+      if (budget.total >= (budget.physicalWindow ?? Infinity) && (hitFixedBudget(wide) || hitFixedBudget(narrow))) {
+        splitHistory = true;
+        return selectRegion(session, keep, incremental, Infinity, { singleTurn: true });
+      }
       return narrow && useful(narrow) && !indexedRegion(narrow) ? narrow : wide;
     };
     const historical = choose(agent.session, retain)
@@ -1619,13 +1808,106 @@ export class HostRuntime {
   eligibleRegion(agent, hard = false, bounded = true, catchUp = false, budget, minimumStart = 0, rebuild = false, capacity = hard) {
     return this.rankedRegions(agent, hard, bounded, catchUp, budget, minimumStart, rebuild, capacity)[0] ?? null;
   }
+  referenceRelayCandidates(agent, access, budget, deadline) {
+    const canSummarize = this.config.contextPaidSummary !== 'off' && this.config.auxiliaryCallsEnabled !== false;
+    if (!Number.isFinite(budget?.physicalWindow) || !this.contextPolicyFor(agent).adaptive || !this.control(access).automaticRestore
+      || (canSummarize && this.config.contextTier !== 'balanced')
+      || budget.total < budget.physicalWindow
+      || !agent.ctx.tools?.schemas?.(agent)?.some(tool => tool.name === 'dsh_origin_stone')) return [];
+    const nodes = agent.session.surface.nodes;
+    const latest = nodes.findLastIndex(seq => isHumanRequest(agent.session.eventAt(seq)));
+    const previous = latest > 0 ? nodes.slice(0, latest).findLastIndex(seq => isHumanRequest(agent.session.eventAt(seq))) : -1;
+    if (previous < 1) return [];
+    const makeRegion = seqs => ({ start: seqs[0], end: seqs.at(-1), seqs, kind: 'archived-context', referenceRelay: true,
+      needsCapacityRelief: canSummarize });
+    const singles = [];
+    const batch = [];
+    let lastReference = -1;
+    let refs = 0;
+    for (let index = previous - 1; index >= 0 && performance.now() < deadline; index--) {
+      const seq = nodes[index], event = agent.session.eventAt(seq);
+      if (referenceMessage(event) === undefined) {
+        if (relayBridge(event) === undefined) lastReference = -2;
+        continue;
+      }
+      singles.push(makeRegion([seq]));
+      if (lastReference === -2 || refs >= 6) continue;
+      if (lastReference === -1) lastReference = index;
+      refs++;
+      if (refs > 1) batch.push(makeRegion(nodes.slice(index, lastReference + 1)));
+    }
+    return [...batch, ...singles];
+  }
+  prepareArchiveIndex(agent, region, records) {
+    const task = this.taskContext(agent);
+    // Local indexes contain the original user messages. Their byte budget
+    // must not depend solely on a paid model's output limit.
+    const limit = region.recoveryIndex ? Math.max(this.config.contextSummaryTokens * 8,
+      Math.min(65536, this.config.contextTargetTokens || 0)) : this.config.contextSummaryTokens * 4;
+    if (!region.referenceRelay) return prepareOriginalIndex(records, task, region.requestSeq, limit, region.fallbackCode,
+      { compact: region.recoveryIndex === true,
+        failureChars: { precise:768, balanced:256, economy:0 }[this.config.contextTier],
+        surfaceConstraints: this.config.contextTier === 'balanced' && !region.tightIndex,
+        recentReply: region.recentReply,
+        recentEvidence: this.config.contextTier === 'precise' && !region.tightIndex,
+        tight: region.tightIndex === true });
+    const access = this.access(agent);
+    const bySeq = new Map(records.map(item => [item.record.metadata.sequence, item]));
+    const referenceTexts = new Map();
+    for (const seq of region.seqs) {
+      const event = agent.session.eventAt(seq), item = bySeq.get(seq), text = referenceMessage(event);
+      if (text !== undefined && this.blocks.isSessionUserOriginal(item, access)) {
+        referenceTexts.set(seq, text);
+        continue;
+      }
+      const bridge = relayBridge(event), record = item?.record;
+      if (bridge !== undefined && record?.body === bridge && record.metadata.actor === 'assistant'
+        && record.metadata.eventType === 'assistant/message' && record.metadata.session === access.session) continue;
+      throw Object.assign(new Error('Marked reference or intervening message is no longer available'), { code: 'CONTEXT_INDEX_SOURCE_UNAVAILABLE' });
+    }
+    return prepareOriginalIndex(records, task, region.requestSeq, limit, undefined, { referenceTexts, preserveAssistant: true });
+  }
+  /**
+   * The immutable floor of a request: what the system prompt, the tool schema and
+   * the output/safety reserves take before a single message is sent.
+   *
+   * This is the missing half of a quiet failure. Selection retired a region with
+   * one reason code, the capacity path asked whether the *fixed* budget was the
+   * reason using a different one (`CONTEXT_FIXED_BUDGET_LIMITED`), and nothing
+   * ever wrote that code. A limited budget therefore looked like unprofitable
+   * material, and the historical split never ran.
+   */
+  fixedBudgetLimited(budget) {
+    if (!Number.isFinite(budget?.window)) return false;
+    const reserve = (Number(this.config.outputReserve) || 0) + (Number(this.config.safetyReserve) || 0);
+    const usable = budget.window - reserve;
+    const fixed = budget?.parts ? budget.parts.system + budget.parts.tools
+      : Number.isFinite(budget?.fixedTokens) ? budget.fixedTokens : null;
+    if (fixed === null) return false;
+    // Only one thing makes a local rewrite useless by construction: the immutable
+    // part already fills the whole usable window, so there is no message space to
+    // trade for. A goal that merely sits below the floor is a quality target, not
+    // a capacity limit, and must not be reported as one.
+    return fixed >= usable;
+  }
+  /** The budget regime a budget-limited verdict was reached under.
+   *
+   *  Two answers are enough: the immutable floor leaves no room, or it does. A
+   *  finer fingerprint would invalidate the memo on every measurement wobble and
+   *  turn "do not rescan the same material" into "rescan every step".
+   */
+  noBenefitCondition(budget) {
+    if (!Number.isFinite(budget?.window)) return 'window-unknown';
+    return this.fixedBudgetLimited(budget) ? 'fixed-limited' : 'has-room';
+  }
   rankedRegions(agent, hard, bounded, catchUp, budget, minimumStart, rebuild, capacity, deadline = Infinity) {
     const preview = Number.isFinite(deadline);
     const access = this.access(agent), epoch = this.control(access).epoch;
     const eligibleStarts = minimumStart ? new Set(agent.session.surface.nodes.slice(minimumStart)) : null;
     const useful = region => (!eligibleStarts || eligibleStarts.has(region.start))
-      && !this.scheduler.isNoBenefit(access.session, { epoch, material: hash(region.seqs), region });
+      && !this.scheduler.isNoBenefit(access.session, { epoch, material: hash(region.seqs), region, condition: this.noBenefitCondition(budget) });
     let regions = this.eligibleRegions(agent, hard, bounded, preview, catchUp, budget, preview ? MAX_COLLABORATION_REGIONS_CHECKED : 256).filter(useful);
+    if (!preview) regions.push(...this.referenceRelayCandidates(agent, access, budget, deadline).filter(useful));
     if (!regions.length && !this.contextPolicyFor(agent).adaptive) regions = this.eligibleRegions(agent, hard, bounded, true).filter(useful);
     const compaction=this.ctx?.get?this.compactionFor(agent):null;
     const meter=compaction?.ctx?.get?.('tokenMeter')??agent.ctx?.get?.('tokenMeter')??this.ctx?.get?.('tokenMeter');
@@ -1678,9 +1960,12 @@ export class HostRuntime {
         const records=this.sourceRecords(agent,region.seqs,{ deadline }),task=this.taskContext(agent);
         const summary=region.kind==='working-tool-history'
           ?prepareWorkingSummary(records,task,region.requestSeq,this.config.contextSummaryTokens*4,{allowFailed:true})
-          :prepareOriginalIndex(records,task,region.requestSeq,this.config.contextSummaryTokens*4,region.fallbackCode);
+          :this.prepareArchiveIndex(agent,region,records);
         body=contextBlockBody(summary.text);deterministic=true;
-      }catch { /* Late adoption and unavailable originals are checked at execution. */ }
+      }catch {
+        // A reference must already be an exact, unredacted archive original.
+        if (region.referenceRelay) continue;
+      }
       const native=body?compressionShrink(agent.session,region.seqs,body,meter,this.config.contextMinShrinkTokens,nodePrices):null;
       const originalTokens=region.seqs.reduce((n,seq)=>n+(nodePrices?.get(seq)??Math.ceil(historyTokens(agent.session.eventAt(seq))/4)),0);
       const replacementTokens=native?.replacementTokens??(body?Math.ceil(body.length/4)+128:this.config.contextSummaryTokens+128);
@@ -1705,9 +1990,17 @@ export class HostRuntime {
     }
     // Include replacement framing, exact action ledgers and constraints. Final
     // native no-shrink validation remains mandatory; a forecast is not a saving.
+    // The reason is decided here, in this scope: `budget` is the same measurement
+    // the ranking above used, and a reason computed in another function would read
+    // as a bare identifier at runtime rather than a cached value.
+    const noBenefitReason = this.fixedBudgetLimited(budget) ? 'CONTEXT_FIXED_BUDGET_LIMITED' : 'CONTEXT_NO_NET_SHRINK';
     if (!preview) this.scheduler.rememberNoBenefit(access.session, ranked.filter(region => region.knownNoBenefit)
-      .map(region => ({ epoch, material: hash(region.seqs), region, access })));
-    let candidates = ranked.filter(region => !region.knownNoBenefit && !region.projectedNoBenefit);
+      .map(region => ({ epoch, material: hash(region.seqs), region, access })), noBenefitReason);
+    // With paid fallback available, a shallow local rewrite must not delay the
+    // existing recovery path. Admit an exact index that makes the request fit.
+    const minimumCapacityRelief = budget?.total - budget?.physicalWindow;
+    let candidates = ranked.filter(region => !region.knownNoBenefit && !region.projectedNoBenefit
+      && (!region.needsCapacityRelief || region.requestNetTokens > minimumCapacityRelief));
     // Prefer useful local work during catch-up, without letting confirmed losses
     // hide a remaining historical summary at the same safe request boundary.
     if (catchUp && budget && !preview) {
@@ -1722,6 +2015,17 @@ export class HostRuntime {
       else if (candidates.some(region => region.projectedRate === null)) candidates = candidates.filter(region => region.projectedRate === null);
     }
     if (catchUp && candidates.some(region => region.kind === 'working-tool-history')) candidates = candidates.filter(region => region.kind === 'working-tool-history');
+    if (capacity && budget) {
+      const references = candidates.filter(region => region.referenceRelay);
+      if (references.length) {
+        const needed = Math.max(this.config.contextMinShrinkTokens, budget.total - Math.floor(budget.physicalWindow * .55));
+        const sufficient = references.filter(region => region.requestNetTokens >= needed);
+        // Rewrite the latest sufficient position to preserve the longest prefix.
+        // If no one position suffices, prefer the largest real saving for this pass.
+        return sufficient.length ? sufficient.sort((a, b) => b.start - a.start)
+          : references.sort((a, b) => b.requestNetTokens - a.requestNetTokens || b.start - a.start);
+      }
+    }
     if (budget && cache?.prefix && this.config.contextPreset === 'cache-first' && catchUp) {
       const policy = this.contextPolicyFor(agent, budget);
       const { targetTokens } = policy.inputReliability;
@@ -1853,6 +2157,105 @@ export class HostRuntime {
     const material = hash(region.seqs);
     const id = hash({ session: agent.session.id, epoch, generation: agent.session.surface.replaceGeneration, material }).slice(0, 32);
     return this.rememberCandidate({ id, region, epoch, material, surfaceGeneration: agent.session.surface.replaceGeneration, session: agent.session.id, at: Date.now() });
+  }
+  // An earlier island can remain after a large later checkpoint. Price the whole
+  // island, not each tool result against the cost of rewriting the same suffix.
+  recoveryIsland(agent, access, epoch, budget, policy, deadline, messages) {
+    if (!this.control(access).automaticRestore || !this.config.capture) return null;
+    const session = agent.session, nodes = session.surface.nodes;
+    const meter = this.compactionFor(agent)?.ctx?.get?.('tokenMeter') ?? agent.ctx?.get?.('tokenMeter');
+    const prices = new Map(meter?.measure(session)?.nodes.map(row => [row.seq, row.tokens]));
+    const target = this.contextTargetTokens(policy);
+    let retain = Math.max(policy.contextWorksetMessages, policy.contextRetainMessages, 1);
+    const previousCards = nodes.filter(seq=>blockCardId(session.eventAt(seq)));
+    const tight = previousCards.reduce((sum,seq)=>sum+(prices.get(seq)??0),0) > target*.25;
+    // A single large, finished answer can exceed the entire recent-history
+    // budget. selectRegion still protects the open turn and tool pairs.
+    const recentBudget = target * (this.config.contextTier === 'balanced' ? .4 : .75);
+    if (policy.adaptive && policy.pressure
+      && (this.config.contextTier === 'economy'
+        || nodes.slice(-retain).reduce((sum,seq)=>sum+(prices.get(seq)??0),0) > recentBudget))
+      retain = 2;
+    if (tight && policy.pressure) retain = 1;
+    // A node count alone can leave a full transcript-sized reply ahead of
+    // the next question. Only move a completed plain-text reply into the
+    // archive; never include an action from the open turn.
+    const closed = this.config.contextTier === 'balanced' ? completedReply(session,messages) : undefined;
+    const prior = closed ?? nodes.at(-2);
+    const bulkyReply = this.config.contextTier === 'balanced' && policy.adaptive && policy.pressure
+      && nodes.length >= 2 && (closed != null || isHumanRequest(session.eventAt(nodes.at(-1))))
+      && (prices.get(prior) ?? 0) > target / 8
+      && session.eventAt(prior).type === 'assistant/message'
+      && session.eventAt(prior).data.message.content.every(block => block.type === 'text');
+    if (bulkyReply) retain = closed == null ? 1 : 0;
+    const spans = [];
+    const saved = this.archiveSelections.get(session);
+    const binding = hash([this.readingKey(access),epoch,session.surface.replaceGeneration,budget.route]);
+    if (saved?.binding === binding) {
+      const start = nodes.indexOf(saved.region.start);
+      if (start >= 0 && start + saved.region.seqs.length <= nodes.length - retain
+        && saved.region.seqs.every((seq,i)=>nodes[start+i]===seq)) spans.push(saved.region);
+    }
+    this.archiveSelections.delete(session);
+    for (let offset = 0; offset < nodes.length - retain && spans.length < 16 && performance.now() < deadline;) {
+      const slice = { surface: { nodes: nodes.slice(offset) }, eventAt: i => session.eventAt(i) };
+      const region = selectRegion(slice, retain, 'islands', Infinity, {closedThrough:bulkyReply ? closed : undefined});
+      if (!region) break;
+      const end = nodes.indexOf(region.end, offset);
+      if (end < offset) break;
+      offset = end + 1;
+      // Keep a stable upper bound while new messages arrive. Grow a second
+      // island in a later pass instead of invalidating a prepared first one.
+      if (region.seqs.length > 768) {
+        const split = region.seqs.findLastIndex((seq,i)=>i<=768 && isHumanRequest(session.eventAt(seq)));
+        if (split <= 0) continue;
+        region.seqs = region.seqs.slice(0,split);
+        region.end = region.seqs.at(-1);
+        offset = nodes.indexOf(region.end)+1;
+      }
+      if (!region.seqs.every(i => {
+        const event = session.eventAt(i);
+        return historyTokens(event) > 0 && (event.data.message ?? event.data).content.every(
+          block => block.type === 'text' || block.type === 'tool-call');
+      })) continue;
+      const original = region.seqs.reduce((n,i) => n + (prices.get(i) ?? 0), 0);
+      if (original > this.config.contextMinShrinkTokens && !spans.some(x=>x.start===region.start))
+        spans.push({ ...region, original, kind: 'archived-context' });
+    }
+    for (const region of spans.sort((a,b) => b.original - a.original)) {
+      if (performance.now() >= deadline) break;
+      if (this.scheduler.isNoBenefit(access.session, {epoch, material:hash(region.seqs), region})) continue;
+      try {
+        const records = this.sourceRecords(agent, region.seqs, { deadline, adoptMissing:true });
+        region.recoveryIndex = true;
+        region.recentReply = bulkyReply && region.end === prior ? prior : undefined;
+        region.tightIndex = tight;
+        const summary = this.prepareArchiveIndex(agent, region, records);
+        if (summary.unknownOperations.length) continue;
+        const text = summary.text + (records.some(r => r.record.metadata.eventType === 'tool/result') ? ARCHIVE_HINT : '');
+        const shrink = compressionShrink(session, region.seqs, contextBlockBody(text), meter, this.config.contextMinShrinkTokens, prices);
+        if (!shrink?.beneficial) continue;
+        const net = shrink.shrinkTokens - region.seqs.reduce((n,i)=>n+(budget.packedHistorySavings?.get(i)?.tokens ?? 0),0);
+        if (net < Math.max(this.config.contextMinShrinkTokens, Math.min(budget.inputTokens - target, budget.inputTokens * .2))) continue;
+        region.selectionEstimate = { ...shrink, expectedNetTokens:shrink.shrinkTokens, basis:'native-framed-local-card' };
+        return this.bindCandidate(agent, epoch, region);
+      } catch (error) {
+        if (error.code === 'CONTEXT_SOURCE_ARCHIVE_PENDING') {
+          this.archiveSelections.set(session,{binding,region});
+          return null;
+        }
+        if (error.code === 'CONTEXT_INDEX_FIXED_BUDGET' && spans.length < 16) {
+          const split = region.seqs.findLastIndex((seq,i)=>i<=region.seqs.length*.8 && isHumanRequest(session.eventAt(seq)));
+          if (split > 0) {
+            const seqs = region.seqs.slice(0,split);
+            spans.push({...region,seqs,end:seqs.at(-1)});
+          }
+          continue;
+        }
+        if (error.code !== 'CONTEXT_INDEX_FIXED_BUDGET') this.failure('context-recovery-index',error,agent);
+      }
+    }
+    return null;
   }
   async deepHistoryCandidate(agent, access, epoch, budget, pressure, signal) {
     const session = agent.session, nodes = session.surface.nodes;
@@ -2111,7 +2514,9 @@ export class HostRuntime {
       const blocks = this.blocks.list(access);
       return { mode: control.mode, epoch: control.epoch, pressure: { total: budget.total, window: budget.window, estimator: budget.estimator, exact: false },
         nativeCompaction: { available: typeof this.compactionFor(agent)?.compactRegion === 'function', resolution: 'agent-owned-preset-or-context', automaticControl: this.nativeAutomatic.ensure(agent) },
-        maintenance: { ...this.maintenanceStatus(agent, budget), inputReliability: policy.inputReliability ?? null, inputTokens: budget.inputTokens,
+        maintenance: { ...this.maintenanceStatus(agent, budget), inputReliability: policy.inputReliability ?? null,
+          feasibility: policy.feasibility ?? null, decision: this.state.contextDecision?.[access.session] ?? null,
+          inputTokens: budget.inputTokens,
           lastRun: this.state.contextPolicy?.[access.session]?.lastRun ?? null, catchUp: this.state.contextCatchup?.[access.session] ?? null },
         candidates: collaboration?.candidates.length ? collaboration.candidates.map(item => item.view)
           : candidate ? [{ id: candidate.id, start: candidate.region.start, end: candidate.region.end, messages: candidate.region.seqs.length }] : [],
@@ -2168,7 +2573,19 @@ export class HostRuntime {
    *  The notice replaces the native checkpoint node, so the next request is clean. */
   recoverBlocks(agent, access, control) {
     this.boundResidentTools(agent, access, control);
-    try { this.blocks.visible(agent.session, access, control.epoch); return []; }
+    // A fork hands this session a native checkpoint plus its card, but not the
+    // derived block record. Rebuilding it here — before the surface is validated
+    // for this request — is what makes "read the inherited card" and "withdraw the
+    // inherited card" the same decision: both then ask one record whether it is
+    // still the checkpoint the host wrote. A rebuild that cannot be finished is
+    // reported, and the host's own card is left untouched for a later pass.
+    try { this.blocks.bindInheritedCards(agent.session, access, control.epoch); }
+    catch (error) { this.failure('context-inherit', error); }
+    try {
+      this.blocks.visible(agent.session, access, control.epoch);
+      this.recordInheritedCheckpoints(agent, access, this.blocks.retainedInherited ?? []);
+      return [];
+    }
     catch (error) {
       const withdrawn = this.blocks.withdraw(agent.session, access, control.epoch);
       if (!withdrawn.length) throw error;
@@ -2178,6 +2595,21 @@ export class HostRuntime {
       this.blocks.visible(agent.session, access, control.epoch);
       return withdrawn;
     }
+  }
+  /** Fork checkpoints are retained once per surface, not re-announced every step. */
+  recordInheritedCheckpoints(agent, access, retained) {
+    const ids = retained.map(row => row.id).sort();
+    const previous = this.state.context[access.session]?.inheritedCheckpoints;
+    if (!ids.length && !previous) return;
+    if (previous && JSON.stringify(previous.ids) === JSON.stringify(ids)) return;
+    const next = { ...(this.state.context[access.session] ?? {}) };
+    if (ids.length) next.inheritedCheckpoints = { status: 'retained', count: ids.length, ids,
+      reason: 'host-fork checkpoint kept without a guessed parent binding' };
+    else delete next.inheritedCheckpoints;
+    this.state.context[access.session] = next;
+    try { this.engine.contextAccounting.recordContextEvent({ kind: 'recovery', status: ids.length ? 'inherited-retained' : 'inherited-cleared',
+      code: 'CONTEXT_FORK_CHECKPOINT_RETAINED', count: ids.length }, access); }
+    catch (error) { this.failure('context-accounting', error, agent); }
   }
   /**
    * Bounded resident tool bodies (`contextMaxResidentToolTokens`).
@@ -2367,8 +2799,28 @@ export class HostRuntime {
     }
     return config;
   }
+  settleContextVerification(agent, sessionId, pressure, pending) {
+    const target = pending.targetTokens || null;
+    const withinTarget = target ? pressure.inputTokens <= target : null;
+    const run = this.state.contextPolicy?.[sessionId]?.lastRun;
+    if (run) { run.nextRequestTokens = pressure.inputTokens; run.nextRequestWithinTarget = withinTarget; }
+    const actualWithinTarget = target && pressure.actualTokens != null ? pressure.actualTokens <= target : null;
+    const observation = { blockId: pending.blockId, compactionId:pending.compactionId, attemptId:pressure.attemptId,
+      beforeTokens:pending.fullBeforeTokens ?? pending.beforeTokens, afterTokens:pressure.inputTokens, targetTokens:target,
+      actualTokens:pressure.actualTokens, actualWithinTarget, withinTarget, outcome:pressure.status, at:Date.now() };
+    const verified = pressure.status === 'succeeded' && pressure.actualTokens != null;
+    this.state.context[sessionId] = { ...this.state.context[sessionId], pendingVerification:null, adopted:observation,
+      verified: verified ? observation : null };
+    try { this.engine.contextAccounting.recordContextEvent({ ...observation, kind:'recovery', status:verified?'verified':'adopted',
+      code: !verified ? 'CONTEXT_NEXT_REQUEST_UNKNOWN' : !target ? 'CONTEXT_NEXT_REQUEST_MEASURED'
+        : actualWithinTarget ? 'CONTEXT_NEXT_REQUEST_WITHIN_TARGET' : 'CONTEXT_NEXT_REQUEST_ABOVE_TARGET'
+    }, this.access(agent)); }
+    catch (error) { this.failure('context-accounting', error, agent); }
+    return { ...pending, afterTokens: pressure.inputTokens, withinTarget };
+  }
   async requestError(payload, next) {
     const { agent, signal, failure } = payload;
+    this.noteProviderFailure(failure, this.access(agent),this.route(agent));
     if (failure.code === RECALL_SOURCE_CHANGED && !signal.aborted) {
       const step = `${payload.turn}:${payload.step}`;
       if (this.recallProjectionRetries.get(agent) === step) return next();
@@ -2389,8 +2841,88 @@ export class HostRuntime {
     }
     return next(); // Preserve the original provider failure without durable progress.
   }
+  /** A terminal main-route error stops new paid dispatches for a bounded window.
+   * It never rewrites the provider failure, switches route or provider, or settles
+   * an in-flight auxiliary call as if it had succeeded. */
+  providerKey(access, provider) {
+    return hash([access.owner,access.domain,access.mode ?? 'real',provider ?? null]);
+  }
+  checkProviderStop(access,route) {
+    for (const provider of [route.provider,null]) {
+      const key = this.providerKey(access,provider);
+      const stop = this.providerStops.get(key);
+      if (!stop) continue;
+      if (Date.now()-stop.at >= this.providerStopWindowMs()) { this.providerStops.delete(key); continue; }
+      throw Object.assign(new Error('Provider route stopped after a terminal request error; no new auxiliary dispatch'),
+        {code:'CONTEXT_PROVIDER_STOPPED'});
+    }
+  }
+  noteProviderFailure(failure, access, route = {}) {
+    const code = String(failure?.code ?? failure?.status ?? failure?.statusCode ?? '');
+    const text = String(failure?.message ?? '');
+    const terminal = /^(?:402|401|403|QUOTA|AUTH|AUTHENTICATION|UNAUTHORIZED|FORBIDDEN|INSUFFICIENT|PAYMENT_REQUIRED)(?:$|[_:-])/iu.test(code)
+      || /insufficient\s+(?:quota|balance)|unauthori[sz]ed|forbidden|payment required/iu.test(text);
+    if (!terminal) return false;
+    this.providerStops.set(this.providerKey(access,route.provider),{code:code || 'provider-terminal',at:Date.now()});
+    try { this.engine.contextAccounting.recordContextEvent({ kind: 'recovery', status: 'stopped',
+      code: 'CONTEXT_PROVIDER_STOPPED' }, access); } catch { /* telemetry is best effort */ }
+    return true;
+  }
+  /** Count repeated payback refusals per candidate so a stable estimate stops
+   * rescanning the same material forever. Bounded memory; cleared on commit. */
+  notePaybackRefusal(access, request) {
+    this.paybackRefusals ??= new Map();
+    if (this.paybackRefusals.size > 2000) this.paybackRefusals.clear();
+    const key = `${access.session}:${request.material ?? hash(request.region?.seqs ?? [])}`;
+    const count = (this.paybackRefusals.get(key) ?? 0) + 1;
+    this.paybackRefusals.set(key, count);
+    return count;
+  }
+  clearPaybackRefusal(access, material) {
+    if (this.paybackRefusals && material) this.paybackRefusals.delete(`${access.session}:${material}`);
+  }
+  providerStopWindowMs() {
+    const configured = Number(this.config.contextProviderStopMs ?? 600000);
+    return Number.isFinite(configured) ? Math.max(0, Math.round(configured)) : 600000;
+  }
   contextCapacityPressure(budget, policy) {
-    return budget.total >= (policy.adaptive ? budget.physicalWindow ?? Infinity : budget.window);
+    if (!policy.adaptive) return budget.total >= budget.window;
+    return budget.total >= (budget.physicalWindow ?? Infinity);
+  }
+  qualityWatermark(budget, policy) {
+    if (!policy.adaptive) return false;
+    const watermark = Number(policy.contextHardWatermarkTokens ?? this.config.contextHardWatermarkTokens) || 0;
+    // A quality hard watermark below the incompressible base can never be met, and
+    // enforcing it would refuse a request no amount of compaction could fit. Raise
+    // it to the feasible floor so the line still means something above the base.
+    const base = Math.max(0, Math.floor(Number(policy.feasibility?.baseTokens) || 0));
+    if (watermark > 0) {
+      const input = Math.max(budget.inputTokens ?? 0, budget.inputEstimate ?? 0,
+        budget.qualityInputTokens ?? budget.projectedInputTokens ?? 0);
+      return input >= Math.max(watermark, base + 1024);
+    }
+    return false;
+  }
+  /** The physical window alone, without any tier watermark or quality line. */
+  contextPhysicalPressure(budget) { return budget.total >= (budget.physicalWindow ?? Infinity); }
+  /** One decision target: the tier's request when reachable, else the floor it can reach. */
+  contextTargetTokens(policy) {
+    return policy?.feasibility?.effectiveTargetTokens ?? policy?.inputReliability?.targetTokens ?? 0;
+  }
+  /** Split the old single "capacity" boolean into the four reasons the plan names:
+   * working watermark, quality urgency, adapter/capacity risk, real physical room. */
+  contextPressureReasons(budget, policy, access) {
+    if (!policy.adaptive) return { level: budget.total >= budget.window ? 'physical' : 'normal',
+      work: budget.total >= budget.window, quality: false, urgent: false, physical: budget.total >= budget.window };
+    const physical = this.contextPhysicalPressure(budget);
+    const watermark = Number(policy.contextHardWatermarkTokens ?? this.config.contextHardWatermarkTokens) || 0;
+    const input = Math.max(budget.inputTokens ?? 0, budget.qualityInputTokens ?? budget.projectedInputTokens ?? 0);
+    const capacityLine = watermark > 0 && input >= watermark;
+    const urgent = this.contextUrgentInput(budget, policy, access);
+    const quality = this.config.contextBurstProtection && Number(this.config.contextQualityCapTokens) > 0 && input >= Number(this.config.contextQualityCapTokens);
+    const work = !!policy.pressure || input >= (policy.inputReliability?.triggerTokens ?? Infinity);
+    return { work, quality, urgent, physical, capacity: capacityLine,
+      level: physical ? 'physical' : urgent ? 'urgent' : quality ? 'quality' : capacityLine || work ? 'work' : 'normal' };
   }
   /** How many further requests one prefix rewrite is assumed to serve while the cache is warm. */
   warmRewriteWindow() { return Math.max(1, Number(this.config.contextWarmPaybackRequests) || 20); }
@@ -2579,7 +3111,8 @@ export class HostRuntime {
     this.scheduler.observeRoute(access.session, retryKey);
     const scheduled = this.scheduler.state(access.session);
     const queued = scheduled.pending || scheduled.running;
-    const profile = hash({ epoch: control.epoch, route: budget.route, window: budget.window, output: budget.output, retryKey });
+    const profile = hash({ epoch: control.epoch, route: budget.route, window: budget.window, output: budget.output, retryKey,
+      tier:this.config.contextTier, target:this.contextTargetTokens(policy), summary:this.config.contextSummaryTokens });
     const generation = agent.session.surface.replaceGeneration;
     const forecastsQuality = this.config.contextBurstProtection && this.config.contextQualityCapTokens > 0
       && budget.window > this.config.contextQualityCapTokens;
@@ -2596,15 +3129,43 @@ export class HostRuntime {
       state.appendGrowth = { profile, generation, samples, inputEstimate: currentInput,
         expected: Math.max(this.config.contextNewMaterialTokens, observed) };
     }
-    const qualityPressure = this.config.auxiliaryCallsEnabled === false
+    const qualityPressure = this.config.auxiliaryCallsEnabled === false || this.config.contextPaidSummary === 'off'
       ? null : deepContextPressure(this.config, budget, state.appendGrowth?.expected);
     const mark = state.lastAdaptiveMaintenance;
     const urgentInput = this.contextUrgentInput(budget, policy, access);
     const hardAtEntry = this.contextCapacityPressure(budget, policy);
+    const trigger = policy.inputReliability?.triggerTokens;
+    // A stream of immediately resolved steps can starve timer-driven archive
+    // pages. Yield only to existing work, within the foreground allowance.
+    if (policy.adaptive && !hardAtEntry && this.hotPathBudgetMs() > 0
+      && [...this.sourceArchive.jobs.values()].some(j=>j.session===access.session && j.status==='pending')) {
+      await this.sourceArchive.wait(access.session,{timeoutMs:Math.min(20,this.hotPathBudgetMs()),signal});
+      signal.throwIfAborted();
+    }
+    if (policy.adaptive && !queued && !hardAtEntry && budget.inputTokens >= trigger*.8
+      && budget.inputTokens < trigger && this.cacheState(access,budget.route)?.prefix && control.automaticRestore) {
+      const nodes = agent.session.surface.nodes;
+      const end = nodes.length - Math.max(policy.contextWorksetMessages,policy.contextRetainMessages,1);
+      const cursor = state.archiveCursor?.generation === generation ? state.archiveCursor.end : Math.max(0,end-768);
+      if (end > cursor && ![...this.sourceArchive.jobs.values()].some(j=>j.session===access.session && j.status==='pending')) {
+        try {
+          const job = this.prefetchSources(agent,[{seqs:nodes.slice(cursor,end)}],performance.now()+30);
+          if (['pending','ready'].includes(job?.status)) state.archiveCursor={generation,end};
+        } catch (error) {
+          if (error.code !== 'CONTEXT_COLLABORATION_DEADLINE') this.failure('context-source-archive',error,agent);
+        }
+      }
+    }
     const continuation = state.targetContinuation;
-    const resumeTarget = policy.adaptive && continuation?.profile === profile && continuation.generation === generation
+    const gap = budget.inputTokens - this.contextTargetTokens(policy);
+    const priorGap = state.recoveryGap;
+    const stalled = priorGap?.profile === profile && priorGap.generation === generation && gap >= priorGap.gap
+      ? priorGap.stalled + 1 : 0;
+    state.recoveryGap = policy.adaptive && gap > 0 && (policy.pressure || continuation?.profile === profile || priorGap?.profile === profile)
+      ? { profile,generation,gap,stalled } : null;
+    const resumeTarget = policy.adaptive && (continuation?.profile === profile && continuation.generation === generation || stalled >= 2)
       && budget.inputTokens + Math.max(budget.expectedNewMaterialTokens, state.appendGrowth?.expected ?? 0)
-        > policy.inputReliability.targetTokens;
+        > this.contextTargetTokens(policy);
     if (!resumeTarget) state.targetContinuation = null;
     const resumeQuality = qualityPressure && !hardAtEntry && !this.contextOutputHeadroomPressure(budget)
       && queued?.trigger === 'quality-watermark' && queued.region?.qualityCallLimit > this.config.contextMaxSummaryCalls
@@ -2680,12 +3241,28 @@ export class HostRuntime {
     this.state.contextPolicy[access.session] = { automation: policy.adaptive ? 'adaptive' : 'manual',
       fallbackBytes: policy.contextFallbackTokens, sliceBytes: policy.contextSliceTokens, v2: policy.contextV2,
       window: budget.window, thresholdRatio: policy.contextThresholdRatio, inputReliability: policy.inputReliability ?? null };
+    // One scheduler decision per boundary: the report, the status tool and the
+    // floating window read this object instead of re-deriving pressure from
+    // different watermarks. Quality lines may schedule work; they never refuse.
+    const reasons = this.contextPressureReasons(budget, policy, access), previousDecision = this.state.contextDecision?.[access.session];
+    this.state.contextDecision ??= {};
+    this.state.contextDecision[access.session] = { at: Date.now(), generation, level: reasons.level, reasons,
+      targetTokens: policy.inputReliability?.targetTokens ?? null,
+      effectiveTargetTokens: this.contextTargetTokens(policy) || null,
+      baseTokens: policy.feasibility?.baseTokens ?? 0,
+      limited: !!policy.feasibility?.limited, limitedCapacity: !!policy.feasibility?.limitedCapacity,
+      inputTokens: budget.inputTokens ?? null };
+    if (policy.feasibility?.limited && !previousDecision?.limited) {
+      try { this.engine.contextAccounting.recordContextEvent({ kind: 'context', status: 'limited',
+        code: 'CONTEXT_TARGET_UNREACHABLE', beforeTokens: budget.inputTokens, tokens: policy.feasibility.baseTokens }, access); }
+      catch (error) { this.failure('context-accounting', error, agent); }
+    }
     const hard = this.contextCapacityPressure(budget, policy);
     const maintenance = this.maintenanceStatus(agent, budget);
-    const pressure = hard || (policy.adaptive ? policy.pressure : budget.total >= budget.window * policy.contextThresholdRatio);
+    const pressure = hard || (policy.adaptive ? policy.pressure || this.qualityWatermark(budget, policy) : budget.total >= budget.window * policy.contextThresholdRatio);
     const expectedGrowth = state.appendGrowth?.profile === profile ? state.appendGrowth.expected : budget.expectedNewMaterialTokens;
     const continueFoldBatch = foldedUrgently && policy.adaptive
-      && budget.inputTokens + expectedGrowth > policy.inputReliability.targetTokens;
+      && budget.inputTokens + expectedGrowth > this.contextTargetTokens(policy);
     // Hysteresis: after a compaction the eligible pool is only slightly smaller than
     // before, so a bare threshold test re-fires on nearly every step of a long turn and
     // rewrites the prompt prefix each time (cold cache). Require a rearm window of new
@@ -2709,8 +3286,18 @@ export class HostRuntime {
     // Work on safe local history before the guard is crossed. A failing large
     // historical summary must not starve independently paired tool receipts.
     const localFirst = policy.adaptive && (pressure || urgentInput || continueFoldBatch || resumeTarget || growth || this.scheduler.state(access.session).failures > 0);
-    const candidate = deep ?? (!resumeQuality && (pressure || continueFoldBatch || resumeTarget || growth || urgentInput)
+    const selectionStarted = performance.now();
+    // A held automatic summary remains queued. It must not prevent the
+    // verified local fallback from ever being considered on later steps.
+    const replaceable = scheduled.pending?.trigger === 'quality-watermark' && !scheduled.running
+      && !scheduled.pending.collaboration && !scheduled.pending.capacity;
+    const recovery = (resumeTarget || policy.adaptive && policy.pressure && this.cacheState(access,budget.route)?.prefix)
+      && (!queued || replaceable) && !hard && !pendingCollaboration && gap > 0
+      ? this.recoveryIsland(agent,access,control.epoch,budget,resumeTarget ? { ...policy, pressure:true } : policy,
+          Math.min(selectionStarted + 150, (payload.contextBoundary?.began ?? selectionStarted) + this.recoveryBudgetMs()), messages) : null;
+    const candidate = recovery ?? deep ?? (!resumeQuality && (pressure || continueFoldBatch || resumeTarget || growth || urgentInput)
       ? this.candidate(agent, control.epoch, hard, localFirst, budget, 0, rebuild) : null);
+    if (payload.contextBoundary) payload.contextBoundary.stages.selectionMs = performance.now() - selectionStarted;
     if (deepPlan?.summaryBudgetLimited && !hard && !this.contextOutputHeadroomPressure(budget)
       && !['working-tool-history', 'archived-context'].includes(candidate?.region.kind)) {
       const deferred = { status: 'deferred', reason: 'quality-summary-budget', code: 'CONTEXT_QUALITY_SUMMARY_BUDGET' };
@@ -2718,8 +3305,8 @@ export class HostRuntime {
       return deferred;
     }
     const fallback = candidate ? { candidateId: candidate.id, region: candidate.region, epoch: control.epoch, surfaceGeneration: candidate.surfaceGeneration, material: candidate.material, retryKey, eligible: maintenance.eligibleTokens,
-      trigger: deep ? 'quality-watermark' : hard ? 'window-preflight' : continueFoldBatch || resumeTarget ? 'input-reliability' : pressure ? 'pressure' : 'growth', hard, access } : null;
-    if (deep && fallback) this.scheduler.enqueue(access.session, { ...fallback, qualityRoute: hash([budget.route, retryKey]) });
+      trigger: deep && !recovery ? 'quality-watermark' : hard ? 'window-preflight' : continueFoldBatch || resumeTarget ? 'input-reliability' : pressure ? 'pressure' : 'growth', hard, access } : null;
+    if (deep && !recovery && fallback) this.scheduler.enqueue(access.session, { ...fallback, qualityRoute: hash([budget.route, retryKey]) });
     const guidanceAllowed = !fallback && !preserveWarmPrefix && !this.scheduler.state(access.session).pending
       && state.steps - state.lastStep >= this.config.contextNudgeIntervalSteps;
     const enoughGrowth = maintenance.eligibleTokens >= policy.contextGrowthTokens
@@ -2745,7 +3332,21 @@ export class HostRuntime {
         && this.candidate(agent, control.epoch);
       if (hint) { state.pending = { ...hint, tokens: maintenance.eligibleTokens }; state.lastStep = state.steps; state.lastTokens = maintenance.eligibleTokens; }
     }
-    if (hard && !fallback && !this.scheduler.state(access.session).pending) throw new Error('Context full and no balanced incremental range; original history retained');
+    // A tier watermark, quality cap or forecast may schedule maintenance, but only
+    // the physical window may refuse the main request. Otherwise an unreachable
+    // precise-tier watermark (below the fixed base) would reject every request.
+    if (hard && !fallback && !this.scheduler.state(access.session).pending && this.contextPhysicalPressure(budget)) {
+      throw new Error('Context full and no balanced incremental range; original history retained');
+    }
+    if (hard && !fallback && !this.scheduler.state(access.session).pending) {
+      const reasons = this.contextPressureReasons(budget, policy, access);
+      this.state.context[access.session] = { status: 'limited', reason: 'no-feasible-range',
+        level: reasons.level, baseTokens: policy.feasibility?.baseTokens ?? 0,
+        targetTokens: policy.inputReliability?.targetTokens ?? null, inputTokens: budget.inputTokens ?? null };
+      try { this.engine.contextAccounting.recordContextEvent({ kind: 'recovery', status: 'limited',
+        code: 'CONTEXT_NO_FEASIBLE_RANGE', level: reasons.level, beforeTokens: budget.inputTokens }, access); }
+      catch (error) { this.failure('context-accounting', error, agent); }
+    }
     try {
       const batchGrowth = policy.adaptive && !queued && !pressure && !urgentInput && !continueFoldBatch && !resumeTarget && candidate?.region.kind === 'working-tool-history';
       state.targetContinuation = null;
@@ -2780,7 +3381,7 @@ export class HostRuntime {
           if (run) {
             run.afterTokens = finalBudget.inputTokens;
             run.targetReached = finalBudget.inputTokens + Math.max(finalBudget.expectedNewMaterialTokens, expectedGrowth)
-              <= this.contextPolicyFor(agent, finalBudget).inputReliability.targetTokens;
+              <= this.contextTargetTokens(this.contextPolicyFor(agent, finalBudget));
           }
           const catchup = this.state.contextCatchup?.[access.session];
           if (catchup?.status === 'ready') catchup.afterTokens = finalBudget.inputTokens;
@@ -2817,7 +3418,61 @@ export class HostRuntime {
       || this.contextCapacityPressure(budget, policy) || this.contextUrgentInput(budget, policy, access));
     const catchUp = policy.adaptive && budget.inputTokens > policy.inputReliability.limitTokens;
     const localFirst = policy.adaptive && (strong || batchGrowth || this.scheduler.state(access.session).failures > 0);
+    // One recovery pass: the boundary that starts above its urgent line (or at a
+    // real capacity edge) keeps its bounded budget for every batch, even after the
+    // input falls back under the urgent line mid-pass. Recomputing "hard" per batch
+    // dropped this pass to the 500 ms optional deadline and stopped 100k+ short.
+    const recoveryPass = policy.adaptive && (catchUp || force || this.contextCapacityPressure(budget, policy)
+      || this.contextUrgentInput(budget, policy, access));
+    const recoveryDeadline = recoveryPass && payload.contextBoundary
+      ? payload.contextBoundary.began + this.recoveryBudgetMs() : Infinity;
+    const boundary = payload.contextBoundary;
     const allowance = { callsRemaining: this.config.contextMaxSummaryCalls, adaptive: policy.adaptive, summaryDeadline: undefined };
+    const stage = (name, start) => { if (boundary) boundary.stages[name] = (boundary.stages[name] ?? 0) + performance.now() - start; };
+    // Catch-up has already crossed a real capacity line, so its source backlog is
+    // prepared as one bounded job before ranking. Ordinary pressure keeps the
+    // 59 ms foreground path: it enqueues, defers, and lets the next boundary read
+    // the finished archive. Preparing batch by batch made each later batch stop
+    // at its own pending region and sent the full 483k prompt.
+    let sourceArchive = null;
+    if (recoveryPass) {
+      const started = performance.now();
+      try {
+        // The whole visible backlog, not the current ranking's first span: later
+        // batches see regions that only became eligible after earlier commits.
+        // Archiving copies bytes; it never moves or rewrites the live surface.
+        const nodes = agent.session.surface.nodes;
+        const tail = this.config.contextTier === 'balanced' && completedReply(agent.session,payload.messages) != null
+          ? 0 : Math.max(1, Math.min(2, this.contextPolicyFor(agent).contextWorksetMessages));
+        const job = this.prefetchSources(agent, [{ seqs: nodes.slice(0, Math.max(0, nodes.length - tail)) }], Infinity);
+        if (job) sourceArchive = job.status === 'pending'
+          ? await this.sourceArchive.wait(access.session, { timeoutMs: this.archiveWaitBudgetMs(), signal })
+          : { status: job.status, cursor: job.cursor, total: job.total, elapsedMs: job.elapsedMs };
+      } catch (error) {
+        if (signal.aborted) throw error;
+        this.failure('context-source-archive', error, agent);
+        sourceArchive = { status: 'error' };
+      }
+      stage('archiveWaitMs', started);
+      if (sourceArchive && boundary) boundary.stages.archiveState = sourceArchive.status;
+      // The first small receipt would split contiguous assistant history. Price
+      // the verified span while it is still intact, after the archive has caught up.
+      const pending = this.scheduler.state(access.session).pending;
+      const priced = this.engine.contextAccounting?.resolvePrice?.(budget.route.provider,budget.route.model,access);
+      const assistantHistory = policy.pressure && priced?.billingMode === 'metered' && priced.cacheRead < priced.input
+        && agent.session.surface.nodes.some(seq=>{
+        const event = agent.session.eventAt(seq);
+        return event.type === 'assistant/message' && historyTokens(event) >= this.config.contextSummaryTokens;
+      });
+      if (!force && (!pending || pending.trigger === 'quality-watermark' && !pending.collaboration && !pending.capacity)
+        && !fallback?.region?.recoveryIndex && !this.contextCapacityPressure(budget, policy)
+        && (this.config.contextPaidSummary === 'off' || this.config.auxiliaryCallsEnabled === false
+          || assistantHistory || this.cacheState(access,budget.route)?.prefix)) {
+        const span = this.recoveryIsland(agent, access, epoch, budget, policy, Math.min(recoveryDeadline, performance.now() + 80), payload.messages);
+        if (span) fallback = { candidateId: span.id, region: span.region, epoch, surfaceGeneration: span.surfaceGeneration,
+          material: span.material, trigger: 'input-reliability', retryKey, access };
+      }
+    }
     // Deterministic native transactions need no LLM allowance. A late-loaded
     // backlog can contain hundreds of safe tool units. Bound work separately,
     // under the same summary call allowance, and remeasure each commit.
@@ -2833,11 +3488,14 @@ export class HostRuntime {
     const remeasure = async () => {
       const started = performance.now();
       try { return await this.budget(agent, messages, signal, targetConfig); }
-      finally { remeasureMs += performance.now() - started; }
+      finally { remeasureMs += performance.now() - started; stage('remeasureMs', started); }
     };
     const targetReached = () => policy.adaptive && budget.inputTokens
-      + Math.max(budget.expectedNewMaterialTokens, expectedGrowth) <= policy.inputReliability.targetTokens;
-    const growthReduction = Math.min(20000, Math.ceil(beforeTokens * .25));
+      + Math.max(budget.expectedNewMaterialTokens, expectedGrowth) <= this.contextTargetTokens(policy);
+    // A growth batch already rewrites the prefix. Finish shedding local tool
+    // results toward the input target while that same rewrite is available.
+    const growthReduction = Math.max(Math.min(20000, Math.ceil(beforeTokens * .25)),
+      beforeTokens + forecastInputGrowthTokens - this.contextTargetTokens(policy));
     let result, failure, batches = 0, commits = 0, stopReason = 'batch-limit', needsMeasurement = false;
     let continuingUrgentLocalBatch = continueFoldBatch;
     const warmSurface = strong && this.config.contextPreset === 'cache-first'
@@ -2887,13 +3545,16 @@ export class HostRuntime {
           const continueUrgentLocal = continuingUrgentLocalBatch && isBatchCandidate
             && row.region?.kind === 'working-tool-history' && (committedPrefix === null || continueCommittedSuffix);
           return this.executeCompression(payload, { ...row, hard: row.hard || hard, capacity: row.capacity || capacity,
-            rebuild: row.rebuild || rebuild, continueUrgentLocal,
+            rebuild: row.rebuild || rebuild, continueUrgentLocal, recoveryPass, recoveryDeadline,
+            archivePrepared: sourceArchive != null,
             continueCommittedSuffix, retryKey, catchUp, capacityRecovery: force, targetConfig: targetConfig ?? row.targetConfig }, allowance);
         };
         try {
           const scheduled = this.scheduler.state(access.session);
           needsMeasurement ||= !!(fallback || scheduled.pending || scheduled.running);
-          result = await timedDrain(fallback && { ...fallback, hard, capacity }, execute,
+          const condition = this.noBenefitCondition(budget);
+          if (scheduled.pending) scheduled.pending.condition = condition;
+          result = await timedDrain(fallback && { ...fallback, hard, capacity, condition }, execute,
             { preferLocal: localFirst, sameBoundary, urgent: hard });
         } catch (error) {
           // Preserve the failed model receipt and its circuit. The independent
@@ -2935,6 +3596,9 @@ export class HostRuntime {
         const previousInput = budget.inputTokens;
         measuredSeq = agent.session.seq;
         budget = await remeasure();
+        // A user cancellation that arrived while the native commit was being
+        // measured must end the turn before the next candidate is prepared.
+        signal.throwIfAborted();
         needsMeasurement = false;
         policy = this.contextPolicyFor(agent, budget);
         if (batchGrowth && beforeTokens - budget.inputTokens >= growthReduction) { stopReason = 'growth-batch-target'; break; }
@@ -2942,10 +3606,13 @@ export class HostRuntime {
           && targetReached()) { stopReason = 'target-reached'; break; }
         if (result.status === 'committed' && budget.inputTokens >= previousInput) { stopReason = 'no-progress'; break; }
         // Yield between transactions once optional maintenance has used its
-        // foreground slice. Physical recovery and adapter headroom still take priority.
+        // foreground slice. A capacity-or-urgent recovery instead uses its whole
+        // bounded pass: stopping at the 750 ms optional cap left a 483k prompt
+        // half-compacted while the request was already above its urgent line.
         const needsHeadroom = this.contextCapacityPressure(budget, policy) || this.contextOutputHeadroomPressure(budget);
-        if (policy.adaptive && !force && attempted?.trigger !== 'model' && !needsHeadroom
-          && performance.now() - began >= OPTIONAL_LOCAL_BATCH_MS) {
+        const outOfBudget = performance.now() - began >= OPTIONAL_LOCAL_BATCH_MS
+          || boundary && performance.now() - boundary.began >= Math.min(500, this.hotPathBudgetMs() || 500);
+        if (policy.adaptive && !force && attempted?.trigger !== 'model' && !needsHeadroom && outOfBudget) {
           stopReason = 'foreground-budget';
           break;
         }
@@ -2954,6 +3621,10 @@ export class HostRuntime {
         const physicalNext = this.contextCapacityPressure(budget, policy);
         const candidate = this.candidate(agent, epoch, physicalNext, localFirst, budget,
           needsHeadroom ? 0 : (committedPrefix ?? 0), rebuildNext, physicalNext);
+        if (result.code === 'CONTEXT_FIXED_BUDGET_LIMITED' && !needsHeadroom && batches >= 2
+          && candidate && !['working-tool-history','archived-context'].includes(candidate.region.kind)) {
+          stopReason = 'fixed-summary-budget'; break;
+        }
         if (!candidate || batchGrowth && candidate.region.kind !== 'working-tool-history') { stopReason = 'no-safe-candidate'; break; }
         if (this.config.contextPreset === 'cache-first' && !allowance.callsRemaining
           && !['working-tool-history', 'archived-context'].includes(candidate.region.kind)) {
@@ -2979,8 +3650,10 @@ export class HostRuntime {
         // Carry an unfinished target across safe steps only after a measured
         // reduction. A resumed step may still have to wait for preparation or cooldown.
         const yieldedWithProgress = commits > 0 && budget.inputTokens < beforeTokens
-          && ['foreground-budget', 'summary-budget', 'batch-limit'].includes(stopReason);
-        const waitingToResume = resumeTarget && (['preparing', 'cooldown'].includes(stopReason)
+          && ['foreground-budget', 'summary-budget', 'batch-limit', 'no-safe-candidate'].includes(stopReason);
+        const archiveRetry = recoveryPass && sourceArchive && ['no-candidate','preparing'].includes(stopReason)
+          && (sourceArchive.total > 0 || sourceArchive.status === 'pending');
+        const waitingToResume = archiveRetry || resumeTarget && (['preparing', 'cooldown'].includes(stopReason)
           || result?.reason === 'hot-path-budget');
         const continueToTarget = fresh && !force && strong && !failure && !targetReached()
           && (yieldedWithProgress || waitingToResume);
@@ -2991,6 +3664,8 @@ export class HostRuntime {
           lastRun: { beforeTokens, afterTokens: fresh ? budget.inputTokens : null, batches, commits, summaryCalls: this.config.contextMaxSummaryCalls - allowance.callsRemaining,
             elapsedMs: Math.round(performance.now() - began), drainMs: Math.round(drainMs), remeasureMs: Math.round(remeasureMs),
             forecastInputGrowthTokens, committedBatchNetInputTokens: fresh && commits > 0 ? beforeTokens - budget.inputTokens : null,
+            effectiveTargetTokens: this.contextTargetTokens(policy) || null, targetLimited: !!policy.feasibility?.limited,
+            baseTokens: policy.feasibility?.baseTokens ?? 0,
             status: failure ? 'failed' : result?.status ?? 'no-candidate', stopReason: failure ? 'failed' : stopReason,
             ...(failure ? { code: failure.code ?? 'CONTEXT_EXECUTION_FAILED' } : {}),
             ...(continueToTarget ? { continueToTarget: true } : {}),
@@ -3026,6 +3701,18 @@ export class HostRuntime {
     if (!Number.isFinite(value)) return FEATURE_DEFAULTS.contextHotPathMs;
     return Math.min(45000, Math.max(0, Math.round(value)));
   }
+  /** One bounded recovery pass for a request already above its urgent line or a
+   * real capacity edge. The archive wait and the local transactions it enables
+   * share this ceiling, so a pending turn never turns into an unbounded stall. */
+  recoveryBudgetMs() {
+    const configured = Number(this.config.contextSourceArchiveMs ?? 2000);
+    const wait = Number.isFinite(configured) ? Math.max(0, Math.round(configured)) : 2000;
+    return Math.min(6000, this.hotPathBudgetMs() + wait);
+  }
+  archiveWaitBudgetMs() {
+    const configured = Number(this.config.contextSourceArchiveMs ?? 2000);
+    return Math.min(2000, Number.isFinite(configured) ? Math.max(0, Math.round(configured)) : 2000);
+  }
   /** Deferred/ready summary work, keyed by the region it belongs to, not by request id. */
   hotPathSummaries() {
     return this.hotPathSummaryRegistry ??= new Map();
@@ -3037,11 +3724,23 @@ export class HostRuntime {
     const paid = !['working-tool-history', 'archived-context'].includes(region.kind);
     const route = paid ? this.auxiliaryRoute(agent) : budget.route;
     const auxiliaryPrice = paid ? pricing?.resolvePrice?.(route.provider, route.model, access) : price;
-    const calls = paid ? remainingCalls : 0;
     const before = Math.ceil(Math.max(budget.inputTokens, budget.inputEstimate, cache.prefix.total));
+    // A summary call carries the material it is asked to summarise plus one fixed
+    // instruction envelope. Billing every call for the whole live prefix
+    // (`calls * (before + chunk)`) overstated the auxiliary input by roughly two
+    // orders of magnitude on a 272k surface and is why the gate never opened.
+    const calls = paid ? Math.max(0, Math.floor(remainingCalls ?? 0)) : 0;
+    const summarised = Math.max(0, Math.floor(saved));
+    const chunk = Math.max(1, this.config.contextChunkTokens);
+    const batchCalls = summarised > 0 ? Math.min(calls, Math.ceil(summarised / chunk)) : 0;
     return maintenancePayback({ before, currentRate: cache.prefix.rate, projectedRate,
-      saved: Math.max(0, Math.floor(saved)), price, auxiliaryPrice, readbackInput: this.config.contextReadTokens,
-      summaryInput: calls * (before + this.config.contextChunkTokens), summaryOutput: calls * this.config.contextSummaryTokens });
+      saved: Math.max(0, Math.floor(saved)), price, auxiliaryPrice,
+      readbackInput: this.config.contextReadTokens ?? FEATURE_DEFAULTS.contextReadTokens,
+      // One rewrite serves every request until the next one; the configured warm
+      // window is how many of them the shave is credited against.
+      window: this.warmRewriteWindow(),
+      summaryInput: batchCalls * (chunk + SUMMARY_ENVELOPE_TOKENS),
+      summaryOutput: batchCalls * (this.config.contextSummaryTokens ?? FEATURE_DEFAULTS.contextSummaryTokens) });
   }
   async executeCompression(payload, request, allowance) {
     const { agent, signal, messages = [] } = payload;
@@ -3059,6 +3758,12 @@ export class HostRuntime {
       || !this.collaborationCurrent(agent, control, request.collaboration.binding))) return { status: 'stale-candidate' };
     const policy = this.contextPolicyFor(agent, budget);
     const physical = this.contextCapacityPressure(budget, policy);
+    const boundary = payload.contextBoundary;
+    const stage = (name, start) => { if (boundary) boundary.stages[name] = (boundary.stages[name] ?? 0) + performance.now() - start; };
+    const deadline = policy.adaptive && boundary && !physical && !request.capacity
+      ? request.recoveryDeadline ?? (request.archivePrepared || request.hard || request.region?.recoveryIndex
+        ? boundary.began + this.recoveryBudgetMs() : boundary.began + Math.min(500, this.hotPathBudgetMs() || 500))
+      : Infinity;
     // Cache admission is reserved for genuine capacity: a physical window, or an
     // explicit route-switch/overflow recovery passed as `capacity`. Urgent input only
     // schedules maintenance and must still pass the projection gate (cache audit R1).
@@ -3080,6 +3785,9 @@ export class HostRuntime {
     // only commit that could keep a full request sendable).
     const region = request.region;
     if (!region) return { status: 'no-safe-candidate' };
+    if (region.referenceRelay && (request.collaboration || request.trigger === 'model'
+      || !this.referenceRelayCandidates(agent, access, budget, Infinity).some(candidate => candidate.start === region.start && candidate.end === region.end)))
+      return { status: 'stale-candidate' };
     const paid = !['working-tool-history', 'archived-context'].includes(region.kind);
     if (paid && this.config.auxiliaryCallsEnabled === false) {
       return { status: 'auxiliary-disabled', code: 'AUXILIARY_DISABLED' };
@@ -3090,10 +3798,32 @@ export class HostRuntime {
       return { status: 'stale-candidate' };
     }
     const cache = this.cacheState(access, budget.route);
+    // Paid summaries are the only part of maintenance that spends money while the
+    // prefix is warm. A tier may withhold them entirely, or spend only in the cold
+    // window where the prefix is being re-cached anyway and the rewrite is free.
+    const paidMode = this.config.contextPaidSummary ?? FEATURE_DEFAULTS.contextPaidSummary;
+    if (paid && paidMode === 'off') return { status: 'summary-disabled', code: 'CONTEXT_PAID_SUMMARY_DISABLED' };
+    if (paid && paidMode === 'cold-only' && cache?.prefix)
+      return { status: 'cache-held', reason: 'paid-summary-cold-window-only' };
+    // Screen the executable path before spending money. A request whose fixed base
+    // already exceeds the window cannot be recovered by any summary, and a candidate
+    // whose own estimate cannot pay for its replacement should not buy a model call
+    // merely to discover that after generation.
+    if (paid && policy.feasibility?.limitedCapacity) {
+      this.state.context[access.session] = { status: 'limited', reason: 'fixed-base-exceeds-window',
+        baseTokens: policy.feasibility.baseTokens, window: budget.window };
+      try { this.engine.contextAccounting.recordContextEvent({ kind: 'recovery', status: 'limited',
+        code: 'CONTEXT_TARGET_UNREACHABLE', beforeTokens: budget.inputTokens, tokens: policy.feasibility.baseTokens }, access); }
+      catch (error) { this.failure('context-accounting', error, agent); }
+      return { status: 'limited', code: 'CONTEXT_TARGET_UNREACHABLE' };
+    }
+    if (paid && request.trigger !== 'model' && (region.selectionEstimate?.expectedNetTokens ?? 0) <= 0) {
+      return { status: 'no-benefit', code: 'CONTEXT_ESTIMATE_NO_SHRINK' };
+    }
     const warm = cache?.prefix ? this.warmRewriteFactor(budget.route, access) : 0;
     const warmActive = warm > 0 && this.warmRewriteBudget(access).requests < this.warmRewriteWindow();
     const sharedRewrite = request.rebuild === true && request.continueCommittedSuffix === true;
-    const shrinkFloor = qualityDeep ? region.minimumShrink
+    let shrinkFloor = qualityDeep ? region.minimumShrink
       : (bypass || request.rebuild === true && (!cache?.prefix || sharedRewrite)) && !warmActive ? this.config.contextMinShrinkTokens
       : this.contextCommitFloor(budget, policy, { urgent: pressured, rewrite: this.contextRewriteCosts(agent)(region), warm: warmActive ? warm : 0 });
     const alreadySaved = region.seqs.reduce((sum, seq) => sum + (budget.packedHistorySavings?.get(seq)?.tokens ?? 0), 0);
@@ -3122,8 +3852,6 @@ export class HostRuntime {
     const providerLeads = request.trigger === 'window-preflight'
       && localSurface > 0 && reportedInput > localSurface * 4;
     const capacityPath = bypass || relief || providerLeads;
-    const shallow = !capacityPath && region.selectionEstimate && Number.isFinite(region.selectionEstimate.expectedNetTokens)
-      && region.selectionEstimate.expectedNetTokens - alreadySaved < shrinkFloor;
     const coldPrefix = projectedRate !== null && projectedRate < CACHE_FLOOR;
     const priceLocalRewrite = !paid && coldPrefix && !sharedRewrite && request.trigger !== 'model';
     const outputHeadroom = this.contextOutputHeadroomPressure(budget);
@@ -3139,9 +3867,21 @@ export class HostRuntime {
     }
     // The quality watermark schedules work. Only actual output headroom can
     // make that work mandatory when the request otherwise fits its window.
+    const recoveryPays = (net, rate) => {
+      if (!region.recoveryIndex || !cache?.prefix || rate == null || cache.held || paid
+        || net < Math.max(budget.inputTokens * .5, budget.inputTokens - this.contextTargetTokens(policy))
+          && !(region.tightIndex && policy.pressure && net >= budget.inputTokens*.6)) return false;
+      const window = this.warmRewriteWindow();
+      const projected = (rate + (window - 1) * cache.prefix.rate) / window;
+      return projected >= CACHE_FLOOR && this.contextPayback(agent, access, budget, region, cache, rate, net, 0)?.allowed === true;
+    };
+    const archiveRecovery = recoveryPays(region.selectionEstimate?.expectedNetTokens - alreadySaved, projectedRate);
+    if (archiveRecovery) shrinkFloor = this.config.contextMinShrinkTokens;
+    const shallow = !capacityPath && region.selectionEstimate && Number.isFinite(region.selectionEstimate.expectedNetTokens)
+      && region.selectionEstimate.expectedNetTokens - alreadySaved < shrinkFloor;
     const admission = this.cacheDecision(access, { route: budget.route, hard: bypass || relief || qualityDeep && outputHeadroom,
       recoverCritical: request.collaboration ? bypass : !policy.adaptive || hard, projectedRate, requireProjection,
-      optional: !request.continueUrgentLocal && !request.continueCommittedSuffix && (request.collaboration != null || policy.adaptive || request.trigger !== 'model'),
+      optional: !archiveRecovery && !request.continueUrgentLocal && !request.continueCommittedSuffix && (request.collaboration != null || policy.adaptive || request.trigger !== 'model'),
       growth: request.trigger === 'growth', automaticRewrite: request.trigger !== 'model' });
     if (!admission.allowed) return { status: 'cache-held', reason: admission.reason };
     // A cold projected prefix is decided above; only then does the saving have to be
@@ -3189,7 +3929,8 @@ export class HostRuntime {
     }
     catch (error) { this.failure('context-accounting', error); }
     const finishReceipt = (status, afterTokens, compactionId, reason) => {
-      if (compressionId) try { this.engine.contextAccounting.finishCompression(compressionId, { status, afterTokens, reason, requestId: request.id, trigger: request.trigger, blockId: stagedBlock?.id, compactionId, start: region.start, end: region.end }, access); }
+      if (compressionId) try { this.engine.contextAccounting.finishCompression(compressionId, { status, afterTokens, reason, requestId: request.id, trigger: request.trigger, blockId: stagedBlock?.id, compactionId, start: region.start, end: region.end,
+        fullBeforeTokens:budget.inputTokens, targetTokens:this.contextTargetTokens(policy) }, access); }
       catch (error) { this.failure('context-accounting', error); }
     };
     try {
@@ -3199,8 +3940,10 @@ export class HostRuntime {
     const operationSignal = AbortSignal.any([signal, this.abort.signal, contextSignal]);
     const previous = this.engine.read(compactId(access), access);
     let records;
-    try { records = this.sourceRecords(agent, region.seqs, { adoptMissing: !request.collaboration && this.contextPolicyFor(agent).adaptive }); }
+    const sourceStarted = performance.now();
+    try { records = this.sourceRecords(agent, region.seqs, { deadline, adoptMissing: !region.referenceRelay && !request.collaboration && policy.adaptive }); }
     catch (error) { if (!request.collaboration) throw error; }
+    finally { stage('sourceMs', sourceStarted); }
     if (request.collaboration && (!records || hash(this.collaborationEvidence(records)) !== request.collaboration.pins)) {
       finishReceipt('stale-candidate', messageEstimate(), undefined, 'sources-changed');
       this.engine.activity?.finish(activity, 'unknown', { technical: 'CONTEXT_COLLABORATION_SOURCES_CHANGED' });
@@ -3213,19 +3956,20 @@ export class HostRuntime {
       const content = event?.type === 'user/message' ? event.data.content : event?.data.message?.content;
       return content?.some(block => !['text', 'tool-call', 'reasoning'].includes(block.type));
     });
-    const archiveHint = '\nExact tool results remain archived. Use dsh_origin_stone context_read with a case-sensitive literal query to find the earliest matching tool result in this session, or add this block ID to narrow the search. Do not rerun tools to recover output.';
+    const archiveHint = ARCHIVE_HINT;
     this.engine.activity?.progress(activity, 'summary');
     compressionStage='preparation';
     let summary;
     let method = 'model-summary';
     if (region.kind === 'archived-context') {
       if (includesMedia()) { finishReceipt('no-benefit', messageEstimate()); this.engine.activity?.finish(activity, 'unknown', {technical:'CONTEXT_INDEX_MEDIA_PROTECTED'}); return { status:'no-benefit', code:'CONTEXT_INDEX_MEDIA_PROTECTED' }; }
-      try { summary = prepareOriginalIndex(records, this.taskContext(agent), region.requestSeq, this.config.contextSummaryTokens * 4, region.fallbackCode); }
+      try { summary = this.prepareArchiveIndex(agent, region, records); }
       catch (error) {
-        if (error.code !== 'CONTEXT_INDEX_FIXED_BUDGET') throw error;
+        if (error.code !== 'CONTEXT_INDEX_FIXED_BUDGET'
+          && !(region.referenceRelay && error.code === 'CONTEXT_INDEX_SOURCE_UNAVAILABLE')) throw error;
         finishReceipt('no-benefit', messageEstimate()); this.engine.activity?.finish(activity, 'unknown', {technical:error.code}); return {status:'no-benefit',code:error.code};
       }
-      method = 'original-index';
+      method = region.referenceRelay ? 'reference-relay' : 'original-index';
     } else if (region.kind === 'working-tool-history') {
       const task = this.taskContext(agent);
       const ledgerBudgetBytes = this.config.contextSummaryTokens * 4;
@@ -3234,7 +3978,7 @@ export class HostRuntime {
       // 缩小的区域只覆盖前面的配对；未覆盖的尾部原样留在历史里，下一次维护再处理。
       let span = region.seqs;
       for (let attempt = 0; span.length > 0; attempt += 1) {
-        const records = this.sourceRecords(agent, span);
+        const records = this.sourceRecords(agent, span, { deadline });
         try {
           summary = prepareWorkingSummary(records, task, region.requestSeq, ledgerBudgetBytes, { allowFailed: true });
           if (span.length !== region.seqs.length) region = { ...region, seqs: span, end: span.at(-1) };
@@ -3265,13 +4009,21 @@ export class HostRuntime {
       }
     }
     if (!summary) {
+      // A local tool card may fall back to a model summary only when the same
+      // paid-summary policy would have admitted that request up front.
+      if (!paid && (this.config.auxiliaryCallsEnabled === false || paidMode === 'off' || paidMode === 'cold-only' && cache?.prefix)) {
+        finishReceipt('summary-disabled', messageEstimate());
+        this.engine.activity?.finish(activity, 'unknown', { technical: 'CONTEXT_LOCAL_SUMMARY_UNAVAILABLE' });
+        return { status: 'summary-disabled', code: 'CONTEXT_LOCAL_SUMMARY_UNAVAILABLE' };
+      }
       const needsFullWait = physical || request.capacity === true || request.trigger === 'model';
       // The main task may wait at most the hot-path budget. Required summaries get the
       // whole budget; optional catch-up summaries get a short slice and are otherwise
       // pushed to the background. `contextTimeoutMs`/`contextAdaptiveWaitMs` stay the
       // total background budget for the provider call itself.
       const hotPathMs = this.hotPathBudgetMs();
-      const waitMs = needsFullWait ? hotPathMs : Math.min(hotPathMs, OPTIONAL_HOT_PATH_CAP_MS);
+      const remaining = Number.isFinite(deadline) ? Math.max(0, Math.floor(deadline - performance.now())) : hotPathMs;
+      const waitMs = Math.min(remaining, needsFullWait ? hotPathMs : Math.min(hotPathMs, OPTIONAL_HOT_PATH_CAP_MS));
       const multiSegment = allowance?.adaptive && this.config.contextPreset === 'cache-first'
         && region.kind !== 'working-summary' && records.reduce((sum, { record }) => sum + estimateTokens(record.body), 0) > summaryInputLimit;
       const backgroundMs = needsFullWait || qualityDeep || multiSegment
@@ -3319,7 +4071,9 @@ export class HostRuntime {
       // the background call finish.
       if (!entry.settled) {
         const wait = entry.deferredOnce ? 0 : waitMs;
+        const waiting = performance.now();
         const waited = await summaryBudgetWait(entry.promise, wait, operationSignal);
+        stage('summaryWaitMs', waiting);
         // A cancelled operation is not a deferral: the user's turn ends here and the
         // background call keeps running for the next safe step. Throw the operation's own
         // reason so the ordinary cancellation path reports the activity as 'cancelled'
@@ -3354,15 +4108,26 @@ export class HostRuntime {
       summary = entry.result;
       // The ready summary is consumed once; a later attempt for the same region would
       // have to regenerate it, exactly like the pre-deferral behaviour.
-      if (registry.get(summaryKey) === entry) registry.delete(summaryKey);
+      if (registry.get(summaryKey) === entry && !Number.isFinite(deadline)) registry.delete(summaryKey);
     }
+    const validationStarted = performance.now();
     workTotal ||= 2;
     reportProgress('validate', workTotal - 2);
     this.engine.activity?.progress(activity, 'coverage');
     compressionStage='source-validation';
     operationSignal.throwIfAborted();
     if (!this.control(access).automaticCompaction || this.control(access).epoch !== control.epoch || this.generations.get(access.session) !== generation || hash(agent.session.surface.nodes) !== surface) throw new Error('Late context result rejected before native switch');
-    for (const ref of summary.coverage) { const current = this.engine.read(ref.id, access); if (!current || current.record.version !== ref.version || current.record.hash !== ref.hash || current.status !== ref.status) throw new Error('Source changed during context generation'); }
+    sourceDeadline(deadline);
+    this.engine.store._snapshot(() => {
+    for (const ref of summary.coverage) {
+      sourceDeadline(deadline);
+      const current = this.engine.read(ref.id, access);
+      if (!current || current.record.version !== ref.version || current.record.hash !== ref.hash || current.status !== ref.status) {
+        this.hotPathSummaries().delete(summaryKey);
+        throw new Error('Source changed during context generation');
+      }
+    }
+    });
     this.assertTaskContext(agent, summary.taskContext);
     if (includesTools) summary = { ...summary, text: summary.text + archiveHint };
     const checkpointArgs = { ids: summary.coverage.map(ref => ref.id), expectedCoverage: summary.coverage, mandatoryIds: summary.mandatoryIds,
@@ -3375,13 +4140,23 @@ export class HostRuntime {
     // every cached token after it is rewritten, so the commit must still be worth the
     // floor; capacity paths keep the configured minimum so an overflow can proceed.
     const shrink = compressionShrink(agent.session, region.seqs, contextBlockBody(summary.text), meter, shrinkFloor);
-    if ((qualityDeep && !shrink) || shrink && (!shrink.beneficial || alreadySaved > 0 && shrink.shrinkTokens - alreadySaved < shrinkFloor)) {
+    stage('validationMs', validationStarted);
+    sourceDeadline(deadline);
+    this.hotPathSummaries().delete(summaryKey);
+    if (archiveRecovery && (!shrink || !recoveryPays(shrink.shrinkTokens - alreadySaved,
+      this.cacheProjection(agent, cache, region.seqs, shrink.replacementTokens, budget.inputEstimate)))) {
+      finishReceipt('deferred', messageEstimate());
+      this.engine.activity?.finish(activity, 'unknown', { technical:'CONTEXT_PAYBACK_CHANGED' });
+      return { status:'cache-held', reason:'local-prefix-payback-insufficient' };
+    }
+    if (((qualityDeep || region.recoveryIndex) && !shrink) || shrink && (!shrink.beneficial || alreadySaved > 0 && shrink.shrinkTokens - alreadySaved < shrinkFloor)) {
       finishReceipt('no-benefit', messageEstimate());
       this.engine.activity?.finish(activity, 'unknown', { technical: 'CONTEXT_NO_NET_SHRINK' });
       return { status: 'no-benefit' };
     }
     this.engine.activity?.progress(activity, 'prepare');
     reportProgress('commit', workTotal - 1);
+    const commitStarted = performance.now();
     stagedBlock = this.blocks.stage(summary, checkpointArgs, control, access);
     this.operations.set(access.session, { text: stagedBlock.body, generation, surface, signal: operationSignal, agent, taskContext: summary.taskContext, coverage: summary.coverage, epoch: control.epoch });
     let nativeResult;
@@ -3400,6 +4175,7 @@ export class HostRuntime {
         throw error;
       }
       nativeResult = result; nativeSwitched = true;
+      this.clearPaybackRefusal(access, request.material);
       operationSignal.throwIfAborted();
       if (this.generations.get(access.session) !== generation) throw new Error('Late native compaction result rejected');
       this.assertTaskContext(agent, summary.taskContext);
@@ -3415,6 +4191,14 @@ export class HostRuntime {
       this.state.context[access.session] = { status: 'committed', method, semanticVerified: false, blockId: stagedBlock.id, checkpointId: checkpoint.id, generation: checkpointArgs.generation, compactionId: result.compactionId, coverage: records.length, externalized: summary.envelope.externalized.length, segments: summary.envelope.segments.length };
       this.engine.activity?.finish(activity, 'succeeded', { progress: { stage: 'complete', completed: workTotal, total: workTotal },
         metrics: [{ label: '覆盖原文', value: records.length, unit: '条' }, { label: '外置片段', value: summary.envelope.externalized.length, unit: '段' }, { label: '摘要片段', value: summary.envelope.segments.length, unit: '段' }] });
+      // A commit is not proof that the next request got smaller. Record the pending
+      // observation; the next assembled main request settles it with real input.
+      this.state.contextVerification ??= {};
+      this.state.contextVerification[access.session] = undefined; // Read every unlinked commit, including those before restart.
+      this.state.context[access.session].pendingVerification = { blockId: stagedBlock.id, compactionId: result.compactionId,
+        beforeTokens: budget.inputTokens ?? null, targetTokens: this.contextTargetTokens(policy) || null,
+        requestedTargetTokens: policy.inputReliability?.targetTokens ?? null,
+        generation: checkpointArgs.generation, surfaceGeneration: agent.session.surface.replaceGeneration, at: Date.now() };
       return { status: 'committed', method, semanticVerified: false, blockId: stagedBlock.id, compactionId: result.compactionId, sources: records.length };
     } catch (error) {
       if (nativeResult) {
@@ -3423,13 +4207,44 @@ export class HostRuntime {
         error.message = `Native surface switched, but plugin checkpoint persistence or late validation failed: ${error.message}`;
       }
       throw error;
-    } finally { this.operations.delete(access.session); }
+    } finally { this.operations.delete(access.session); stage('commitMs', commitStarted); }
     } catch (error) {
+      if (!nativeSwitched && !signal.aborted && ['CONTEXT_SOURCE_ARCHIVE_PENDING', 'CONTEXT_COLLABORATION_DEADLINE'].includes(error.code)) {
+        const reason = error.code === 'CONTEXT_SOURCE_ARCHIVE_PENDING' ? 'source-archive-pending' : 'foreground-budget';
+        const progress = { status: 'preparing', deferred: true, resume: true, reason, code: error.code,
+          archived: error.archived, archiveSources: error.archiveSources, archiveMs: error.archiveMs };
+        if (boundary && error.archiveMs != null) boundary.stages.backgroundArchiveMs = error.archiveMs;
+        finishReceipt('deferred', undefined, undefined, reason);
+        this.state.context[access.session] = progress;
+        this.engine.activity?.finish(activity, 'unknown', { detail: 'budget-wait', technical: error.code });
+        return progress;
+      }
+      if (error.code === 'CONTEXT_FIXED_BUDGET_LIMITED' && error.beforeDispatch && !nativeSwitched
+        && policy.adaptive && !request.collaboration) {
+        this.state.context[access.session] = { status: 'limited', reason: 'fixed-summary-budget',
+          code: error.code, required: error.required, available: error.available, beforeDispatch: true };
+        finishReceipt('no-benefit', messageEstimate(), undefined, error.code);
+        // The scheduler persists the final receipt with the dispatch condition.
+        this.engine.activity?.finish(activity, 'unknown', { technical: error.code });
+        return { status: 'no-benefit', code: error.code };
+      }
       if (error.code === 'CONTEXT_COLD_SUMMARY_PAYBACK' && !nativeSwitched) {
         const reason = 'cold-summary-payback-insufficient';
+        // A payback refusal is a deferral, not a permanent veto. Three refusals of
+        // the same material mean the estimate is stable; stop re-scanning it and
+        // let a genuine capacity path (which bypasses the payback gate) decide.
+        const refusals = this.notePaybackRefusal(access, request);
+        if (refusals >= (Number(this.config.contextPaybackRefusalLimit) || 3)) {
+          try { this.scheduler.rememberNoBenefit(access.session, [{ epoch: control.epoch, material: request.material,
+            region: request.region, access }]); } catch (rememberError) { this.failure('context-scheduler', rememberError, agent); }
+          finishReceipt('no-benefit', messageEstimate(), undefined, 'payback-refused');
+          this.state.context[access.session] = { status: 'no-benefit', reason: 'payback-refused', refusals };
+          this.engine.activity?.finish(activity, 'unknown', { technical: 'CONTEXT_PAYBACK_REFUSED' });
+          return { status: 'no-benefit', code: 'CONTEXT_PAYBACK_REFUSED' };
+        }
         finishReceipt('deferred', undefined, undefined, reason);
         this.engine.activity?.finish(activity, 'unknown', { detail: 'budget-wait', technical: error.code });
-        return { status: 'cache-held', reason, code: error.code };
+        return { status: 'cache-held', reason, code: error.code, refusals };
       }
       if (error.code === 'CONTEXT_QUALITY_SUMMARY_BUDGET' && !nativeSwitched) {
         finishReceipt('deferred', undefined, undefined, 'quality-summary-budget');
@@ -3507,6 +4322,12 @@ export class HostRuntime {
         const total = admission.total;
         self.contextReadings.before(self.readingKey(self.access(agent)),pressure.inputTokens,agent.session.surface.replaceGeneration);
         const policy = contextPolicy(self.config, { ...capacity, ...pressure, outputReserve, safetyReserve: self.config.safetyReserve });
+        const reading = self.contextReadings.row(self.readingKey(self.access(agent)));
+        const last = self.state.contextPolicy?.[options.sessionId]?.lastRun;
+        const action = self.state.context?.[options.sessionId];
+        reading.maintenance = { target:policy.inputReliability?.targetTokens ?? null, base:policy.feasibility?.baseTokens ?? null,
+          effective:self.contextTargetTokens(policy) || null, status:admission.refused ? 'refused' : action?.status,
+          reason:action?.reason ?? last?.stopReason, saved:last?.commits > 0 && last.afterTokens != null ? last.beforeTokens-last.afterTokens : null };
         const reliability = policy.adaptive && self.control(self.access(agent)).automaticCompaction ? policy.inputReliability : null;
         const reliabilityExceeded = reliability && pressure.inputTokens >= reliability.urgentTokens;
         const maintenanceExceeded = policy.adaptive ? total > (capacity.physicalWindow ?? Infinity) : admission.maintenanceExceeded;
@@ -3553,7 +4374,8 @@ export class HostRuntime {
           const prior=self.state.compressionPressure[options.sessionId];
           const generation=agent.session.surface.replaceGeneration;
           self.state.compressionPressure[options.sessionId]={status:'pending-safe-step',inputTokens:pressure.inputTokens,
-            targetTokens:reliability.targetTokens,triggerTokens:reliability.triggerTokens,generation,taskContinuous:true};
+            targetTokens:reliability.targetTokens,effectiveTargetTokens:self.state.contextDecision?.[options.sessionId]?.effectiveTargetTokens ?? reliability.targetTokens,
+            triggerTokens:reliability.triggerTokens,generation,taskContinuous:true};
           if(!prior || prior.generation!==generation) {
             try {
               const activity=self.engine.activity?.start('compress','当前会话的上下文压缩',self.access(agent));
@@ -3585,10 +4407,12 @@ export class HostRuntime {
           const access = self.access(operation.agent), control = self.control(access);
           if (!control.automaticCompaction || control.epoch !== operation.epoch || hash(operation.agent.session.surface.nodes) !== operation.surface) throw new Error('Late native summary ownership or surface changed');
           self.assertTaskContext(operation.agent, operation.taskContext);
+          self.engine.store._snapshot(() => {
           for (const ref of operation.coverage) {
             const current = self.engine.read(ref.id, access);
             if (!current || current.record.version !== ref.version || current.record.hash !== ref.hash || current.status !== ref.status) throw new Error('Source changed before native context switch');
           }
+          });
         }
       };
       validate();
@@ -4030,3 +4854,5 @@ export class HostRuntime {
     agent.session.append('user/message', message(`源石交付状态：${status}。${text}`, '交付核查状态'), { surfaceOp: 'append' });
   }
 }
+
+

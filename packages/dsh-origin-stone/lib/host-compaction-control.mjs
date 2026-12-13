@@ -6,7 +6,7 @@ import { NATIVE_CONTROL_AUDITED_VERSIONS } from './host-compat.mjs';
 const original = service => service?.[symbols.original] ?? service;
 const methods = ['compactIfNeeded', 'compactPressure'];
 
-/** rc.3 adapter. compactPressure is private upstream: isolate and version-guard
+/** compactPressure is private upstream: isolate and version-guard
  * this coupling. Config.auto is read only at construction; editing it does not
  * remove listeners. Native transactions and manual compaction stay untouched.
  */
@@ -58,7 +58,12 @@ export class NativeAutomaticControl {
       lease.descriptors[name] = Object.getOwnPropertyDescriptor(service, name);
       const native = service[name];
       lease.wrappers[name] = function(agent, ...args) {
-        if (control.owns(agent, service)) return Promise.resolve(null);
+        // On 0.3 the host checks fit for a pending model switch before its
+        // request header changes. Let its strict threshold check run with the
+        // incoming model's budget; Stone still owns ordinary step pressure.
+        const strictModelSwitch = basicPackage.version === '0.3.0-rc.1'
+          && name === 'compactPressure' && args[2] === true;
+        if (!strictModelSwitch && control.owns(agent, service)) return Promise.resolve(null);
         return native.call(this, agent, ...args);
       };
       Object.defineProperty(service, name, { configurable: true, writable: true, value: lease.wrappers[name] });

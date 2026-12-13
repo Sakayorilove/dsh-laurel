@@ -368,14 +368,16 @@ export function apply(ctx, input) {
     runtime.efficiency.register(runtimeCtx, id => runtimeCtx.agents.get(id))
   })
   ctx.on('agent/pre-step', async (payload, next) => {
+    const contextBoundary = { began: performance.now(), stages: {} }
     let decision = await prepareStep(payload, next)
     if (disposed || !state.enabled || decision?.kind !== 'enter') return decision
     // Finalize recall once against the settled context surface.
-    try { await runtime.beforeStep({ ...payload, messages: decision.messages }) } catch (error) {
+    const endDecoding = engine.store.beginDecoding()
+    try { await runtime.beforeStep({ ...payload, messages: decision.messages, contextBoundary }) } catch (error) {
       if (payload.signal.aborted) throw error
       failure('automatic-context', error, payload.agent)
       if (state.context[payload.agent.session.id]?.status !== 'native-switched-checkpoint-unavailable') state.context[payload.agent.session.id] = { status: 'retained-old-surface', reason: error.message }
-    }
+    } finally { endDecoding(); state.runtimeMetrics.contextBoundary = { ...contextBoundary.stages, totalMs: performance.now() - contextBoundary.began } }
     decision = await prepareRecall(payload, decision)
     try {
       const guidance = runtime.takeContextGuidance(payload.agent)

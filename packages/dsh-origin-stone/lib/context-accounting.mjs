@@ -164,11 +164,20 @@ export class ContextAccounting {
     if (row.status === 'deferred' && ['hot-path-budget', 'quality-summary-budget', 'cold-summary-payback-insufficient'].includes(input.reason)) row.reason = input.reason;
     if (row.status === 'stale-candidate' && input.reason === 'sources-changed') row.reason = input.reason;
     for (const key of ['requestId', 'blockId', 'compactionId', 'trigger']) if (label(input[key])) row[key] = input[key];
-    for (const key of ['start', 'end']) if (count(input[key])) row[key] = input[key];
+    for (const key of ['start', 'end', 'targetTokens', 'fullBeforeTokens']) if (count(input[key])) row[key] = input[key];
     row.afterTokens = count(input.afterTokens) ? input.afterTokens : null;
     this.store.db.prepare('UPDATE context_compressions SET data=? WHERE id=?').run(JSON.stringify(row), id);
     this.reportCache.clear();
     return true;
+  }
+  pendingVerification(access) {
+    const scope = this._scope(access);
+    return this.store.db.prepare(`SELECT data FROM context_compressions
+      WHERE owner=? AND domain=? AND mode=? AND session=? AND json_extract(data,'$.status')='committed'
+      AND json_extract(data,'$.firstMainAttemptId') IS NULL AND json_extract(data,'$.targetTokens') IS NOT NULL
+      AND json_extract(data,'$.scope.project')=? AND json_extract(data,'$.scope.workspace')=? ORDER BY rowid`)
+      .all(access.owner,access.domain,access.mode ?? 'real',access.session,scope.project,scope.workspace)
+      .map(({data}) => JSON.parse(data));
   }
   linkFirstMainAttempt(compactionId, attemptId, access) {
     if (this.closed || !label(compactionId) || !label(attemptId)) return false;
@@ -198,9 +207,10 @@ export class ContextAccounting {
   recordContextEvent(input, access) {
     if (this.closed) return null;
     const scope = this._scope(access);
-    if (!['request', 'read', 'recall', 'recovery', 'conflict', 'guidance', 'fold', 'collaboration'].includes(input.kind) || !/^[a-z][a-z-]{0,63}$/u.test(input.status ?? '')) throw new TypeError('Invalid context event');
+    if (!['context', 'request', 'read', 'recall', 'recovery', 'conflict', 'guidance', 'fold', 'collaboration'].includes(input.kind) || !/^[a-z][a-z-]{0,63}$/u.test(input.status ?? '')) throw new TypeError('Invalid context event');
     const row = { ...identity(access), scope, id: input.requestId ? hash([access.owner, access.domain, access.mode, access.session, input.requestId]) : randomUUID(), at: new Date().toISOString(), kind: input.kind, status: input.status };
-    for (const key of ['trigger', 'candidateId', 'blockId', 'code', 'compactionId']) if (label(input[key])) row[key] = input[key];
+    for (const key of ['trigger', 'candidateId', 'blockId', 'code', 'compactionId','attemptId']) if (label(input[key])) row[key] = input[key];
+    for (const key of ['afterTokens','actualTokens','targetTokens','estimateTokens','forecastTokens']) if (count(input[key])) row[key] = input[key];
     if (row.kind === 'read' && row.status === 'read' && row.blockId) {
       const commit = this.store.db.prepare(`SELECT id, json_extract(data,'$.compactionId') AS compactionId
         FROM context_compressions WHERE owner=? AND domain=? AND mode=? AND session=?
@@ -332,9 +342,14 @@ export class ContextAccounting {
       let compressionCount = 0, committedCount = 0, committedReduction = 0, latestCommitted = null;
       let measuredCount = 0, estimatedValueCny = 0, valuedTokens = 0, valuedCount = 0, inferredCount = 0, currentPriceTokens = 0;
       let historicalEvidence;
+      const committedCompactions = new Set();
       for (const row of this._rows('context_compressions', access, options)) {
         compressionCount++;
         if (row.status === 'committed') {
+          // One native compaction is one reduction. A retried preparation or a
+          // re-read receipt must not be summed as a second commit.
+          if (row.compactionId && committedCompactions.has(row.compactionId)) { compressions.push(row); if (compressions.length > 100) compressions.shift(); continue; }
+          if (row.compactionId) committedCompactions.add(row.compactionId);
           committedCount++;
           const reduced = count(row.beforeTokens) && count(row.afterTokens) ? row.beforeTokens - row.afterTokens : null;
           if (reduced !== null) {

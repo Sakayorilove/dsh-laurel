@@ -150,3 +150,4 @@ export function activityResult(result) {
     || result.budget?.state === 'unknown-window') return { status: 'unknown', detail: 'review-required' };
   return { status: 'succeeded', detail: 'operation-complete' };
 }
+

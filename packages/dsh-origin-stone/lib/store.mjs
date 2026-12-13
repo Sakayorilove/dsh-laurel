@@ -1,13 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync, readdirSync, lstatSync, realpathSync, renameSync, unlinkSync, existsSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { hash as cryptoHash, randomUUID } from 'node:crypto';
 import { KINDS, MODES, AUTHORIZED_GRANTS, StoneError, checkIdentity, permits, validateScope, compareEnvironment, tokens, checkConditions } from './policy.mjs';
 import { ScopeService } from './scope.mjs';
 import { ProjectRegistry } from './project-registry.mjs';
 import { HistoryContent } from './storage-v3.mjs';
 
-const digest = value => createHash('sha256').update(value).digest('hex');
+const digest = value => cryptoHash('sha256', value);
 const json = value => JSON.stringify(value);
 const clone = value => JSON.parse(json(value));
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
@@ -150,7 +150,7 @@ export class StoneStore {
           }
           this.db.prepare('INSERT INTO maintenance(action,at,data) VALUES (?,?,?)').run('schema-1-to-2', now(), json({ backup: this.migrationBackup, checked: ['records', 'revisions', 'commits'] }));
         }
-        if (!this.db.prepare('SELECT value FROM vault_meta WHERE key=?').get('propagation-refs-v1')) {
+        if (!this.db.prepare("SELECT value FROM vault_meta WHERE key='propagation-refs-v1'").get()) {
           for (const field of ['sources', 'dependencies']) {
             this.db.exec(`INSERT OR IGNORE INTO propagation_refs(target_id,dependent_id)
               SELECT json_extract(ref.value,'$.id'),r.id FROM records r,json_each(r.data,'$.${field}') ref
@@ -356,22 +356,66 @@ export class StoneStore {
   }
 
   _assert(access) { if (this.closed) throw new StoneError('CLOSED', 'Vault is closed.'); checkIdentity(access, this.owner, this.domain); }
-  _permits(record, access) { return permits(record, this.scope.resolve(access), this.owner, this.domain); }
+  _permits(record, access) {
+    // Direct scope matches require no grants. Never trust caller-supplied grants.
+    const { owner, domain, mode, project, workspace, session, task } = access;
+    return permits(record, { owner, domain, mode, project, workspace, session, task }, this.owner, this.domain)
+      || permits(record, this.scope.resolve(access), this.owner, this.domain);
+  }
   #currentRecord;
   #historicalRecord;
   #legacyRecord;
+  #normalizing;
+  #decoded;
+  // Only reuse decoding, never an authorization result. Match SQLite's exact
+  // current JSON on every read. Packed rows must verify their external content.
+  beginDecoding() {
+    const pool = { rows:new Map(), digests:new WeakMap(), bytes:0 };
+    this.#decoded = pool;
+    return () => { if (this.#decoded === pool) this.#decoded = undefined; };
+  }
+  _decodeOriginal(row) {
+    const pool = this.#decoded;
+    if (!pool || !row || this.historyContent.current || row.data.length < 512) return this.historyContent.readRecord(row);
+    const item = pool.rows.get(row.data);
+    if (item) return item;
+    const value = this.historyContent.readRecord(row);
+    if (value.kind === 'E' && pool.bytes + row.data.length < 8 * 1024 * 1024) {
+      pool.rows.set(row.data,value);
+      pool.bytes += row.data.length;
+    }
+    return value;
+  }
+  _bodyDigest(record) {
+    const pool = this.#decoded;
+    if (!pool || record.kind !== 'E') return digest(record.body);
+    const entry = pool.digests.get(record);
+    if (entry?.body === record.body) return entry.hash;
+    const hash = digest(record.body);
+    pool.digests.set(record,{body:record.body,hash});
+    return hash;
+  }
   _raw(id, version, currentRecord) {
+    const cache = this.#normalizing;
+    if (!cache) return this._loadRaw(id, version, currentRecord);
+    if (!cache.has(id)) cache.set(id, new Map());
+    const versions = cache.get(id);
+    if (!versions.has(version)) versions.set(version, this._loadRaw(id, version, currentRecord));
+    return versions.get(version);
+  }
+  _loadRaw(id, version, currentRecord) {
     const current = this.#currentRecord ??= this.db.prepare('SELECT data FROM records WHERE id=?');
     if (version === undefined) {
       const row = current.get(id);
-      return this.historyContent.readRecord(row);
+      return this._decodeOriginal(row);
     }
     // Every version lives once, in `commits`. `revisions` used to hold a second
     // copy of each superseded version, which measured 613 MB of a 2.9 GB vault;
     // `(id,version)` is unique there and no version exists only in `revisions`.
     const historical = this.#historicalRecord ??= this.db.prepare('SELECT seq AS contentSeq,data FROM commits WHERE id=? AND version=? LIMIT 1');
     const row = historical.get(id, version);
-    if (row) return JSON.parse(this.historyContent.read(row));
+    if (row) return this.historyContent.active || this.historyContent.current
+      ? JSON.parse(this.historyContent.read(row)) : this._decodeOriginal(row);
     // New records no longer duplicate their current version into revisions.
     // The authoritative current row remains readable through the fallback.
     if (currentRecord?.version === version) return currentRecord;
@@ -404,6 +448,13 @@ export class StoneStore {
   }
 
   _normalize(input, access, previous) {
+    if (!this.inTransaction || input?.kind !== 'STATE') return this._normalizeRecord(input, access, previous);
+    const outer = this.#normalizing;
+    this.#normalizing = new Map();
+    try { return this._normalizeRecord(input, access, previous); }
+    finally { this.#normalizing = outer; }
+  }
+  _normalizeRecord(input, access, previous) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new StoneError('INVALID_INPUT', 'A record object is required.');
     if (!KINDS.includes(input.kind)) throw new StoneError('INVALID_INPUT', 'Unknown record kind.');
     if (!hasText(input.title) || input.title.length > 500 || !hasText(input.body) || Buffer.byteLength(input.body) > MAX_BODY) {
@@ -598,9 +649,9 @@ export class StoneStore {
   _materialize(record, data = json(record)) {
     const scope = record.scope ?? {};
     const [body, stored] = this.historyContent.recordColumns(record.id, record.body, data);
-    this.db.prepare(`INSERT INTO records(id,version,kind,status,mode,body,data,scope_level,scope_project,scope_workspace,scope_session) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+    (this.writeCurrent ??= this.db.prepare(`INSERT INTO records(id,version,kind,status,mode,body,data,scope_level,scope_project,scope_workspace,scope_session) VALUES (?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET version=excluded.version,kind=excluded.kind,status=excluded.status,mode=excluded.mode,body=excluded.body,data=excluded.data,
-        scope_level=excluded.scope_level,scope_project=excluded.scope_project,scope_workspace=excluded.scope_workspace,scope_session=excluded.scope_session`)
+        scope_level=excluded.scope_level,scope_project=excluded.scope_project,scope_workspace=excluded.scope_workspace,scope_session=excluded.scope_session`))
       .run(record.id, record.version, record.kind, record.status, record.mode, body, stored,
         scope.level ?? null, scope.project ?? null, scope.workspace ?? null, scope.session ?? null);
   }
@@ -612,10 +663,10 @@ export class StoneStore {
     // created it. Writing a second copy into `revisions` was the vault's largest
     // duplicated payload, so `records` now holds the current version and `commits`
     // holds every version.
-    const commit = this.db.prepare('INSERT INTO commits(id,version,action,at,data) VALUES (?,?,?,?,?)').run(record.id, record.version, action, now(), data);
+    const commit = (this.writeCommit ??= this.db.prepare('INSERT INTO commits(id,version,action,at,data) VALUES (?,?,?,?,?)')).run(record.id, record.version, action, now(), data);
     if (this.historyContent.active) this.historyContent.pack(commit.lastInsertRowid, data);
-    this.db.prepare('DELETE FROM record_search WHERE id=?').run(record.id);
-    if (!['revoked', 'deleted'].includes(record.status)) this.db.prepare('INSERT INTO record_search(id,tokens) VALUES (?,?)').run(record.id, tokens(`${record.title} ${record.body}`).join(' '));
+    (this.deleteSearch ??= this.db.prepare('DELETE FROM record_search WHERE id=?')).run(record.id);
+    if (!['revoked', 'deleted'].includes(record.status)) (this.writeSearch ??= this.db.prepare('INSERT INTO record_search(id,tokens) VALUES (?,?)')).run(record.id, tokens(`${record.title} ${record.body}`).join(' '));
   }
 
   put(input, access) {
@@ -639,7 +690,7 @@ export class StoneStore {
         throw new StoneError('ALREADY_EXISTS', 'Use optimistic revision to change an existing record.');
       }
       const record = this._normalize(input, access);
-      this._save(record, 'create'); return clone(record);
+      this._save(record, 'create'); return { ...clone({ ...record, body: null }), body: record.body };
   }
 
   revise(id, expectedVersion, patch, access) {
@@ -715,7 +766,7 @@ export class StoneStore {
     path = new Set([...path, id]);
     const reasons = []; let status = 'verified';
     const mark = (next, reason) => { if (next === 'insufficient' || status === 'verified') status = next; reasons.push(reason); };
-    if (record.hash !== (snapshot ? snapshot.digest(record) : digest(record.body))) mark('insufficient', 'Content hash mismatch.');
+    if (record.hash !== (snapshot ? snapshot.digest(record) : this._bodyDigest(record))) mark('insufficient', 'Content hash mismatch.');
     if (current.status === 'revoked') mark('insufficient', 'Record was revoked.');
     if (record.status === 'candidate') mark('insufficient', 'Candidate has not passed activation checks.');
     if (current.status === 'review' || record.status === 'review') mark('historical', 'Dependencies or evidence require review.');
@@ -756,7 +807,7 @@ export class StoneStore {
     }
     if (record.kind === 'E' && status === 'verified') reasons.push('Verified archive identity and content; this does not establish objective truth.');
     if (record.kind !== 'E' && status === 'verified') reasons.push('Source integrity and recorded review attestation checked; semantic truth is not automatically proven.');
-    const visible = path.size === 1 ? clone(record) : record;
+    const visible = path.size === 1 ? { ...clone({ ...record, body: null }), body: record.body } : record;
     if (path.size === 1) visible.links = (visible.links ?? []).filter(link => { const target = raw(link.id); return target && this._permits(target, access) && target.status !== 'deleted'; });
     return { record: visible, status, reasons: [...new Set(reasons)], sources,
       rootEvidenceCount: new Set(sources.flatMap(value => value.rootIds ?? [])).size };
@@ -781,7 +832,7 @@ export class StoneStore {
           return versions.get(version);
         },
         digest: record => {
-          if (!hashes.has(record)) hashes.set(record, digest(record.body));
+          if (!hashes.has(record)) hashes.set(record, this._bodyDigest(record));
           return hashes.get(record);
         },
       };
@@ -1331,9 +1382,13 @@ export class StoneStore {
     const statement = mode === 'TRUNCATE' ? 'TRUNCATE' : 'PASSIVE';
     const checkpoint = this.db.prepare(`PRAGMA wal_checkpoint(${statement})`);
     if (wait) return checkpoint.get();
+    return this._withoutBusyWait(() => checkpoint.get());
+  }
+
+  _withoutBusyWait(fn) {
     const { timeout } = this.db.prepare('PRAGMA busy_timeout').get();
     this.db.exec('PRAGMA busy_timeout=0');
-    try { return checkpoint.get(); }
+    try { return fn(); }
     finally { this.db.exec(`PRAGMA busy_timeout=${timeout}`); }
   }
 

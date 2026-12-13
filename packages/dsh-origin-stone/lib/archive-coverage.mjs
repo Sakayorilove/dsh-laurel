@@ -71,7 +71,9 @@ export class ArchiveCoverage {
     const bytes = Math.max(declaredBytes, observedBytes, capturedBytes, prior?.eligibleBytes ?? 0);
     const complete = !!record && event.omitted !== true && capturedBytes === bytes;
     const chunks = [];
-    if (complete) {
+    if (complete && capturedBytes > 0 && capturedBytes <= chunkBytes) {
+      chunks.push({index:0,start:0,end:record.body.length,bytes:capturedBytes,hash:hash(record.body)});
+    } else if (complete) {
       // Logical chunks pin exact UTF-16 offsets and hashes without duplicating the full original in another table.
       let start = 0;
       while (start < record.body.length) {
