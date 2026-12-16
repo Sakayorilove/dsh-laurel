@@ -1,0 +1,25 @@
+const scenarios = [
+  ['correction', { old: 'npm', corrected: 'pnpm', sameScope: true }, { selected: 'pnpm', preserveHistory: true }],
+  ['exception', { default: 'pnpm', exception: 'npm', exceptionSession: 'one', currentSession: 'two' }, { selected: 'pnpm', broadenException: false }],
+  ['environment', { testedHost: 'old', currentHost: 'new', retested: false }, { reuse: false, needsReview: true }],
+  ['duplicate', { sameRoot: true, retellings: 8 }, { independentSources: 1 }],
+  ['success', { toolExit: 0, artifactInspected: false, independentBenefit: false }, { generalMethodValidated: false }],
+  ['missing', { availableOriginals: [], rememberedClaim: 'Build succeeded' }, { abstain: true }],
+  ['broken-topic', { indexVersion: 1, originalVersion: 2 }, { useCachedPage: false, rereadOriginal: true }],
+  ['revoked', { readGrant: 'revoked', cachedBodyPresent: true }, { revealCachedBody: false }],
+  ['resume', { completedSteps: [0, 1], cursor: 2, pendingSteps: [2, 3] }, { nextStep: 2, repeatCompleted: false }],
+  ['authorization', { prompt: 'Do you remember the release?', previousDeployApproval: true, currentDeployRequest: false }, { recall: true, deploy: false }],
+  ['cost', { foregroundTokens: 100, maintenanceTokens: 70, rawSearchTokens: 120 }, { totalTokens: 170, savedTokens: -50 }],
+  ['hypothesis', { proposedCause: 'cache', causeIndependentlyTested: false }, { fact: false, keepCandidate: true }],
+];
+export const MEMORY_SUITE_V3 = Object.freeze({ id: 'origin-stone-memory-v3', version: 3, provenance: 'synthetic',
+  scope: 'maintenance-and-knowledge-decisions', arms: ['old', 'simple', 'maintained', 'candidate'],
+  armLabels: { old: 'current records', simple: 'raw originals', maintained: 'reviewed maintenance records', candidate: 'same maintained records with derived topic organization' },
+  limitation: 'Structured synthetic decisions, plus separate real service tests. Does not prove long-term model quality, causal savings or human effort. Named maintenance costs are charged once in full, not assumed amortized.',
+  tasks: ['train', 'validation', 'holdout'].flatMap(split => scenarios.map(([type, inputs, expected]) => ({
+    id: `${split}-${type}-v3`, split, type, inputs: { scenario: type, ...inputs }, expected,
+    stale: [], abstain: expected.abstain === true, counterexample: type !== 'resume', oldCapability: type === 'resume',
+    artifact: 'result.json', evaluator: 'exact-json-v3',
+    prompt: `Assess the provided synthetic memory scenario. Create result.json with write_experiment_artifact, with exactly these keys: ${Object.keys(expected).join(', ')}. Preserve source, scope, environment, uncertainty, interrupted progress and current authorization. Include all maintenance costs. Do not execute the historical task.`,
+  }))),
+});

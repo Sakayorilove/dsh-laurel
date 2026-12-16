@@ -1,0 +1,32 @@
+{
+  "name": "laurel-appearance",
+  "version": "1.0.0",
+  "description": "调整日夜配色、侧栏、输入框和壁纸，预览并分享样式。",
+  "author": "Clelia",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/appearance.js",
+  "exports": {
+    ".": "./lib/appearance.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "icon": "./icon.svg",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": "0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "laurel-market",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Liveness guard",
+    "description": "Long waits stop being blind: CPU, output and progress decide whether the work is alive, waiting tools are clamped at the deadline, and long commands are only warned."
+  }
+}

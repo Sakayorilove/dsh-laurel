@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "aliases": {
+    "art/center-v06/sidebar-stencil-light.webp": "/laurel-center/materials/ee7f44403467430739ffc96d2953b97ef5b7994c0ea304c7e1c8e6844f66cd2a.webp",
+    "art/center-v06/sidebar-stencil-dark.webp": "/laurel-center/materials/76016a5de08c3e18c113131cf24ab7c03153b2dbcd2bc3f8c203ba2ea2954165.webp",
+    "art/center-v06/sidebar-stencil-orbit-light.webp": "/laurel-center/materials/b8e9de169c42f8bc8c46f6df5f2a588be1260c2849aa0bd8b63e2b9a53a35831.webp",
+    "art/center-v06/sidebar-stencil-orbit-dark.webp": "/laurel-center/materials/dd59c6f6d5edf1f94c8e5a53fecfb7b44cf127b5045624e5d4a2d3d63d74b11d.webp"
+  },
+  "files": [
+    {
+      "name": "b8e9de169c42f8bc8c46f6df5f2a588be1260c2849aa0bd8b63e2b9a53a35831.webp",
+      "mime": "image/webp",
+      "bytes": 17472,
+      "width": 274,
+      "height": 336
+    },
+    {
+      "name": "dd59c6f6d5edf1f94c8e5a53fecfb7b44cf127b5045624e5d4a2d3d63d74b11d.webp",
+      "mime": "image/webp",
+      "bytes": 17472,
+      "width": 274,
+      "height": 336
+    },
+    {
+      "name": "ee7f44403467430739ffc96d2953b97ef5b7994c0ea304c7e1c8e6844f66cd2a.webp",
+      "mime": "image/webp",
+      "bytes": 88946,
+      "width": 444,
+      "height": 858
+    },
+    {
+      "name": "76016a5de08c3e18c113131cf24ab7c03153b2dbcd2bc3f8c203ba2ea2954165.webp",
+      "mime": "image/webp",
+      "bytes": 50132,
+      "width": 444,
+      "height": 858
+    }
+  ]
+}
