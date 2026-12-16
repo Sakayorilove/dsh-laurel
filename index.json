@@ -1,0 +1,165 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Laurel",
+    "zh": "Laurel"
+  },
+  "plugins": [
+    {
+      "name": "dsh-origin-stone",
+      "title": {
+        "zh": "源石",
+        "en": "Origin Stone"
+      },
+      "description": {
+        "zh": "保存有来源的经历、接续当前任务、管理可修订的认识与方法。",
+        "en": "Keeps sourced experience, resumes the current task, and manages revisable understanding."
+      },
+      "versions": [
+        {
+          "version": "0.7.0-alpha.19-curation.11",
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          },
+          "publishTimestamp": 1797412520,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Sakayorilove/dsh-laurel.git",
+            "commit": "8c935eba92d435d24266910fe025f5de54408afa",
+            "path": "packages/dsh-origin-stone"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dsh-prompt-forge",
+      "title": {
+        "zh": "草稿锻造台",
+        "en": "Prompt forge"
+      },
+      "description": {
+        "zh": "输入框旁的草稿锻造台：按模板改写或重组，逐条接受或拒绝，保留原稿与撤销记录。",
+        "en": "A forge beside the composer: rewrite or reorganize a draft with templates, accept or reject each edit, keep the original and an undo journal."
+      },
+      "versions": [
+        {
+          "version": "0.7.1",
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          },
+          "publishTimestamp": 1797412520,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Sakayorilove/dsh-laurel.git",
+            "commit": "8c935eba92d435d24266910fe025f5de54408afa",
+            "path": "packages/dsh-prompt-forge"
+          }
+        }
+      ]
+    },
+    {
+      "name": "laurel-reasoning-scroll",
+      "title": {
+        "zh": "思考滚动窗",
+        "en": "Reasoning scroll"
+      },
+      "description": {
+        "zh": "把「思考」的展开体做成限高滚动窗：渐变淡出、流式贴底、结束收起，可把工具过程也并进来。",
+        "en": "Turns the reasoning block into a height-capped scroll window: faded text, auto-follow while streaming, collapses when done. Tool-call output can share the same cap."
+      },
+      "versions": [
+        {
+          "version": "0.1.2",
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          },
+          "publishTimestamp": 1797412520,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Sakayorilove/dsh-laurel.git",
+            "commit": "8c935eba92d435d24266910fe025f5de54408afa",
+            "path": "packages/laurel-reasoning-scroll"
+          }
+        }
+      ]
+    },
+    {
+      "name": "laurel",
+      "title": {
+        "zh": "Laurel 通知",
+        "en": "Laurel Notifications"
+      },
+      "description": {
+        "zh": "提醒提问、审批和完成事件。",
+        "en": "Get reminders for questions, approvals, and completed work."
+      },
+      "versions": [
+        {
+          "version": "0.1.1",
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          },
+          "publishTimestamp": 1797412520,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Sakayorilove/dsh-laurel.git",
+            "commit": "8c935eba92d435d24266910fe025f5de54408afa",
+            "path": "packages/laurel"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dsh-liveness-guard",
+      "title": {
+        "zh": "长等待看门狗",
+        "en": "Liveness guard"
+      },
+      "description": {
+        "zh": "长等待不再盲等：按 CPU、输出、进度三条硬信号判断卡死，等待类工具到点收束，长命令只告警不误杀。",
+        "en": "Long waits stop being blind: CPU, output and progress decide whether the work is alive, waiting tools are clamped at the deadline, and long commands are only warned."
+      },
+      "versions": [
+        {
+          "version": "0.4.4",
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          },
+          "publishTimestamp": 1797412520,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Sakayorilove/dsh-laurel.git",
+            "commit": "8c935eba92d435d24266910fe025f5de54408afa",
+            "path": "packages/dsh-liveness-guard"
+          }
+        }
+      ]
+    },
+    {
+      "name": "laurel-appearance",
+      "title": {
+        "zh": "Laurel 外观",
+        "en": "Laurel Appearance"
+      },
+      "description": {
+        "zh": "调整日夜配色、侧栏、输入框和壁纸，预览并分享样式。",
+        "en": "Preview and share light and dark palettes, sidebar, composer and wallpaper styles."
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "engines": {
+            "dsh": "0.3.0-rc.2"
+          },
+          "publishTimestamp": 1797412520,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Sakayorilove/dsh-laurel.git",
+            "commit": "8c935eba92d435d24266910fe025f5de54408afa",
+            "path": "packages/laurel-appearance"
+          }
+        }
+      ]
+    }
+  ]
+}
